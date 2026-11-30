@@ -41,6 +41,23 @@ describe('suspendBunIdleTimeout', () => {
 		])
 	})
 
+	test('lifts again for a stream sent after the restore', () => {
+		const server = createBunServer()
+		const { ctx, raw } = createBunContext(server)
+		setBunIdleTimeout(server, 30)
+
+		const restoreFirst = suspendBunIdleTimeout(ctx)
+		restoreFirst?.()
+		suspendBunIdleTimeout(ctx)
+		restoreFirst?.()
+
+		expect(server.timeout.mock.calls).toEqual([
+			[raw, 0],
+			[raw, 30],
+			[raw, 0],
+		])
+	})
+
 	test('uses the given request instead of ctx.req.raw', () => {
 		const server = createBunServer()
 		const { ctx } = createBunContext(server)
