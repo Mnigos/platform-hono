@@ -32,8 +32,8 @@ export function setBunIdleTimeout(server: object, seconds: number) {
  * timeout on the keep-alive connection after the response, so call the
  * returned function before the stream closes to restore the server's timeout;
  * Bun ignores it once the response has completed. Returns nothing outside
- * Bun and when the request's timeout is already lifted, so only the first
- * caller restores it.
+ * Bun and while the request's timeout is already lifted, so only the first
+ * caller restores it; a stream sent after that restore lifts it again.
  */
 export function suspendBunIdleTimeout(
 	ctx: Context,
@@ -49,6 +49,7 @@ export function suspendBunIdleTimeout(
 	return () => {
 		if (restored) return
 		restored = true
+		SUSPENDED_REQUESTS.delete(request)
 		server.timeout(request, idleTimeout)
 	}
 }
