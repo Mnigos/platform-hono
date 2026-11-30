@@ -101,19 +101,33 @@ app.
 
 Bun closes connections that stay idle, including slow handlers that have not
 written a byte yet. The adapter sets Bun's `idleTimeout` to its maximum of 255
-seconds and disables it for `@Sse()` streams. Load balancers commonly close
-idle keep-alive connections after 60 seconds; a shorter server timeout lets
-Bun close a connection the balancer is about to reuse, which the client sees
-as a 502. The long default also keeps a slow handler from being cut off before
-it writes its first byte. Change it with `bun.idleTimeout` (`0` disables it):
+seconds. Load balancers commonly close idle keep-alive connections after 60
+seconds; a shorter server timeout lets Bun close a connection the balancer is
+about to reuse, which the client sees as a 502. The long default also keeps a
+slow handler from being cut off before it writes its first byte. Change it with
+`bun.idleTimeout` (`0` disables it):
 
 ```ts
 new HonoAdapter({ bun: { idleTimeout: 60 } })
 ```
 
-A long idle timeout also keeps slow clients connected longer. Put slow-client
-(Slowloris) protection at the edge, in the load balancer or reverse proxy in
-front of the app.
+Streamed replies are exempt while they stream: `@Sse()`, a returned
+`ReadableStream`, Node.js `Readable`, `StreamableFile`, or `Response` with a
+body. The adapter calls `server.timeout(request, 0)` when it builds the
+response and restores `idleTimeout` when the stream ends, so a stream can stay
+silent between writes for any length of time, and the keep-alive connection is
+closed after `idleTimeout` again once the stream is done. The handler's work
+before it returns the stream still counts as idle time. A Hono route mounted on
+`app.getHttpAdapter().getInstance()` does not go through the adapter's reply
+path, so a long silent stream there needs its own
+`c.env.timeout(c.req.raw, 0)`. Proxies and load balancers in front of the app
+have their own idle limits, so long silent SSE streams usually still need an
+application-level heartbeat, such as a `: ping` comment every 30 seconds.
+
+A long idle timeout also keeps slow clients connected longer, and a client that
+stops reading a streamed reply is not timed out. Put slow-client (Slowloris)
+protection at the edge, in the load balancer or reverse proxy in front of the
+app.
 
 Request size limits are enforced by the adapter on both runtimes. `Bun.serve`
 does not expose `GET` and `HEAD` request bodies, so they are never parsed or
