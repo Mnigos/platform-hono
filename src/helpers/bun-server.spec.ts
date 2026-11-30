@@ -26,6 +26,21 @@ describe('suspendBunIdleTimeout', () => {
 		])
 	})
 
+	test('leaves the restore to the first caller for the same request', () => {
+		const server = createBunServer()
+		const { ctx, raw } = createBunContext(server)
+		setBunIdleTimeout(server, 30)
+
+		const restore = suspendBunIdleTimeout(ctx)
+
+		expect(suspendBunIdleTimeout(ctx)).toBeUndefined()
+		restore?.()
+		expect(server.timeout.mock.calls).toEqual([
+			[raw, 0],
+			[raw, 30],
+		])
+	})
+
 	test('uses the given request instead of ctx.req.raw', () => {
 		const server = createBunServer()
 		const { ctx } = createBunContext(server)
