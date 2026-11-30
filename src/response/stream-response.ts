@@ -1,6 +1,7 @@
 import type { Readable } from 'node:stream'
 import type { StreamableFile } from '@nestjs/common'
 import type { Context } from 'hono'
+import { suspendBunIdleTimeout } from '../helpers/bun-server'
 import {
 	getCurrentRequest,
 	getExistingState,
@@ -80,9 +81,17 @@ function createByteStream(ctx: Context, stream: ReadableStream<unknown>) {
 		cleanup()
 		await reader.cancel(reason).catch(() => undefined)
 	}
-	cleanup = registerClientDisconnect(ctx, () => {
+	const removeDisconnectListener = registerClientDisconnect(ctx, () => {
 		cancelSource(new Error('Client disconnected')).catch(() => undefined)
 	})
+	const restoreIdleTimeout = suspendBunIdleTimeout(
+		ctx,
+		getExistingState(ctx)?.rawRequest
+	)
+	cleanup = () => {
+		removeDisconnectListener()
+		restoreIdleTimeout?.()
+	}
 
 	return new ReadableStream<Uint8Array>({
 		async cancel(reason) {
