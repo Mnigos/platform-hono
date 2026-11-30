@@ -1,7 +1,6 @@
 import type { OutgoingHttpHeaders } from 'node:http'
 import { PassThrough, Readable } from 'node:stream'
 import type { Context } from 'hono'
-import { getBunServer } from '../helpers/bun-server'
 import { finalizeResponse } from '../helpers/response'
 import type { RequestState } from '../request/request-state-core'
 
@@ -65,7 +64,6 @@ function createSseBridge(state: RequestState) {
 	stream.flushHeaders = () => undefined
 	stream.writeHead = (statusCode, reasonPhraseOrHeaders, headers) => {
 		bridge.started = true
-		getBunServer(ctx)?.timeout(state.rawRequest, 0)
 		const outgoingHeaders =
 			typeof reasonPhraseOrHeaders === 'string'
 				? headers

@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events'
 import type { ServerOptions as HttpsServerOptions } from 'node:https'
 import type { AddressInfo } from 'node:net'
 import { Server as TlsServer } from 'node:tls'
+import { setBunIdleTimeout } from '../helpers/bun-server'
 import { DEFAULT_BUN_IDLE_TIMEOUT } from '../options'
 
 type FetchHandler = (
@@ -91,6 +92,8 @@ export class BunHttpServer extends EventEmitter {
 
 		try {
 			this.server = Bun.serve(this.getServeOptions(port, hostname))
+			// Bun applies no idle timeout to Unix socket connections.
+			setBunIdleTimeout(this.server, this.unixSocketPath ? 0 : this.idleTimeout)
 		} catch (error) {
 			if (callback) this.removeListener('listening', callback)
 			process.nextTick(() => this.emit('error', error))

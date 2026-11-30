@@ -101,12 +101,24 @@ app.
 
 Bun closes connections that stay idle, including slow handlers that have not
 written a byte yet. The adapter sets Bun's `idleTimeout` to its maximum of 255
-seconds and disables it for `@Sse()` streams. Change it with `bun.idleTimeout`
-(`0` disables it):
+seconds. Change it with `bun.idleTimeout` (`0` disables it):
 
 ```ts
 new HonoAdapter({ bun: { idleTimeout: 60 } })
 ```
+
+Streamed replies are exempt while they stream: `@Sse()`, a returned
+`ReadableStream`, Node.js `Readable`, `StreamableFile`, or `Response` with a
+body. The adapter calls `server.timeout(request, 0)` when it builds the
+response and restores `idleTimeout` when the stream ends, so a stream can stay
+silent between writes for any length of time, and the keep-alive connection is
+closed after `idleTimeout` again once the stream is done. The handler's work
+before it returns the stream still counts as idle time. A Hono route mounted on
+`app.getHttpAdapter().getInstance()` does not go through the adapter's reply
+path, so a long silent stream there needs its own
+`c.env.timeout(c.req.raw, 0)`. Proxies and load balancers in front of the app
+have their own idle limits, so long silent SSE streams usually still need an
+application-level heartbeat, such as a `: ping` comment every 30 seconds.
 
 Request size limits are enforced by the adapter on both runtimes. `Bun.serve`
 does not expose `GET` and `HEAD` request bodies, so they are never parsed or

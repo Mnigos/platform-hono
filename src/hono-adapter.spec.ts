@@ -9,6 +9,7 @@ import type {
 	CustomOrigin,
 } from '@nestjs/common/interfaces/external/cors-options.interface'
 import type { Context } from 'hono'
+import { setBunIdleTimeout } from './helpers/bun-server'
 import { getNestHonoRequest, type NestHonoRequest } from './helpers/request'
 import { HonoAdapter } from './hono-adapter'
 
@@ -1495,5 +1496,96 @@ describe('HonoAdapter', () => {
 		await expect(response.text()).resolves.toBe('data: ok\n\n')
 		expect(clientIp).toBe('127.0.0.1')
 		expect(bunServer.timeout).toHaveBeenCalledWith(expect.any(Request), 0)
+	})
+
+	test('restores the Bun idle timeout when an SSE stream ends', async () => {
+		const adapter = createInitializedAdapter()
+		const bunServer = { requestIP: vi.fn(() => null), timeout: vi.fn() }
+		setBunIdleTimeout(bunServer, 255)
+
+		adapter.get('/events', (_req, ctx) => {
+			const stream = (
+				ctx as Context & {
+					raw: PassThrough & {
+						writeHead: (statusCode: number) => PassThrough
+					}
+				}
+			).raw
+			stream.writeHead(200).end('data: ok\n\n')
+		})
+
+		const response = await adapter.hono.request('/events', {}, bunServer)
+
+		await expect(response.text()).resolves.toBe('data: ok\n\n')
+		expect(bunServer.timeout.mock.calls).toEqual([
+			[expect.any(Request), 0],
+			[expect.any(Request), 255],
+		])
+	})
+
+	test('lifts the Bun idle timeout for a streamed reply until it ends', async () => {
+		const adapter = createInitializedAdapter()
+		const bunServer = { requestIP: vi.fn(() => null), timeout: vi.fn() }
+		setBunIdleTimeout(bunServer, 30)
+		let finish: () => void = () => undefined
+
+		adapter.get('/stream', async (_req, ctx) => {
+			await adapter.reply(
+				ctx,
+				new ReadableStream<string>({
+					start(controller) {
+						controller.enqueue('first')
+						finish = () => controller.close()
+					},
+				})
+			)
+		})
+
+		const response = await adapter.hono.request('/stream', {}, bunServer)
+		const reader = response.body?.getReader()
+		await reader?.read()
+
+		expect(bunServer.timeout.mock.calls).toEqual([[expect.any(Request), 0]])
+
+		finish()
+		await reader?.read()
+
+		expect(bunServer.timeout.mock.calls).toEqual([
+			[expect.any(Request), 0],
+			[expect.any(Request), 30],
+		])
+	})
+
+	test('lifts the Bun idle timeout on the request Bun served after ctx.req.raw is replaced', async () => {
+		const adapter = createInitializedAdapter()
+		const bunServer = { requestIP: vi.fn(() => null), timeout: vi.fn() }
+		const request = new Request('http://localhost/stream')
+
+		adapter.use((_req: unknown, ctx: Context, next: () => void) => {
+			ctx.req.raw = new Request(ctx.req.raw)
+			next()
+		})
+		adapter.get('/stream', async (_req, ctx) => {
+			await adapter.reply(ctx, new ReadableStream({ start: c => c.close() }))
+		})
+
+		await adapter.hono.request(request, undefined, bunServer)
+
+		expect(bunServer.timeout).toHaveBeenCalledOnce()
+		expect(bunServer.timeout.mock.calls[0]?.[0]).toBe(request)
+	})
+
+	test('keeps the Bun idle timeout for a plain reply', async () => {
+		const adapter = createInitializedAdapter()
+		const bunServer = { requestIP: vi.fn(() => null), timeout: vi.fn() }
+
+		adapter.get('/plain', async (_req, ctx) => {
+			await adapter.reply(ctx, { ok: true })
+		})
+
+		const response = await adapter.hono.request('/plain', {}, bunServer)
+
+		await expect(response.json()).resolves.toEqual({ ok: true })
+		expect(bunServer.timeout).not.toHaveBeenCalled()
 	})
 })
