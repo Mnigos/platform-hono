@@ -109,8 +109,8 @@ new HonoAdapter({ bun: { idleTimeout: 60 } })
 
 Streamed replies are exempt while they stream: `@Sse()`, a returned
 `ReadableStream`, Node.js `Readable`, `StreamableFile`, or `Response` with a
-body. The adapter calls `server.timeout(request, 0)` when it builds the
-response and restores `idleTimeout` when the stream ends, so a stream can stay
+body. The adapter calls `server.timeout(request, 0)` when Bun starts sending
+the stream and restores `idleTimeout` when the stream ends, so a stream can stay
 silent between writes for any length of time, and the keep-alive connection is
 closed after `idleTimeout` again once the stream is done. The handler's work
 before it returns the stream still counts as idle time. A Hono route mounted on

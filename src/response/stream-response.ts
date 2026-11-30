@@ -70,35 +70,46 @@ function createByteStream(ctx: Context, stream: ReadableStream<unknown>) {
 	const removeDisconnectListener = registerClientDisconnect(ctx, () => {
 		cancelSource(new Error('Client disconnected')).catch(() => undefined)
 	})
-	const restoreIdleTimeout = suspendBunIdleTimeout(
-		ctx,
-		getExistingState(ctx)?.rawRequest
-	)
+	let restoreIdleTimeout: (() => void) | undefined
+	let consumed = false
 	cleanup = () => {
 		removeDisconnectListener()
 		restoreIdleTimeout?.()
 	}
 
-	return new ReadableStream<Uint8Array>({
-		async cancel(reason) {
-			await cancelSource(reason)
-		},
-		async pull(controller) {
-			try {
-				const { done, value } = await reader.read()
-				if (finished || done) {
-					finished = true
-					cleanup()
-					controller.close()
-					return
+	return new ReadableStream<Uint8Array>(
+		{
+			async cancel(reason) {
+				await cancelSource(reason)
+			},
+			async pull(controller) {
+				// Lifted on the first read, which `highWaterMark: 0` defers until the
+				// server consumes the body, so a response replaced before it is sent
+				// leaves the connection's idle timeout alone.
+				if (!(consumed || finished)) {
+					consumed = true
+					restoreIdleTimeout = suspendBunIdleTimeout(
+						ctx,
+						getExistingState(ctx)?.rawRequest
+					)
 				}
-				controller.enqueue(toUint8Array(value))
-			} catch (error) {
-				await cancelSource(error)
-				controller.error(error)
-			}
+				try {
+					const { done, value } = await reader.read()
+					if (finished || done) {
+						finished = true
+						cleanup()
+						controller.close()
+						return
+					}
+					controller.enqueue(toUint8Array(value))
+				} catch (error) {
+					await cancelSource(error)
+					controller.error(error)
+				}
+			},
 		},
-	})
+		{ highWaterMark: 0 }
+	)
 }
 
 /**

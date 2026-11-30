@@ -1,6 +1,7 @@
 import type { OutgoingHttpHeaders } from 'node:http'
 import { PassThrough, Readable } from 'node:stream'
 import type { Context } from 'hono'
+import { suspendBunIdleTimeout } from '../helpers/bun-server'
 import { finalizeResponse } from '../helpers/response'
 import type { RequestState } from '../request/request-state-core'
 
@@ -64,6 +65,13 @@ function createSseBridge(state: RequestState) {
 	stream.flushHeaders = () => undefined
 	stream.writeHead = (statusCode, reasonPhraseOrHeaders, headers) => {
 		bridge.started = true
+		// Nest middleware can write an SSE stream without the route's reply
+		// path, so the bridge lifts Bun's idle timeout itself.
+		const restoreIdleTimeout = suspendBunIdleTimeout(ctx, state.rawRequest)
+		if (restoreIdleTimeout) {
+			stream.once('end', restoreIdleTimeout)
+			stream.once('close', restoreIdleTimeout)
+		}
 		const outgoingHeaders =
 			typeof reasonPhraseOrHeaders === 'string'
 				? headers

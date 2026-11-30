@@ -1569,10 +1569,29 @@ describe('HonoAdapter', () => {
 			await adapter.reply(ctx, new ReadableStream({ start: c => c.close() }))
 		})
 
-		await adapter.hono.request(request, undefined, bunServer)
+		const response = await adapter.hono.request(request, undefined, bunServer)
+		await response.text()
 
 		expect(bunServer.timeout).toHaveBeenCalledOnce()
 		expect(bunServer.timeout.mock.calls[0]?.[0]).toBe(request)
+	})
+
+	test('keeps the Bun idle timeout when a streamed reply is replaced before it is sent', async () => {
+		const adapter = createInitializedAdapter()
+		const bunServer = { requestIP: vi.fn(() => null), timeout: vi.fn() }
+
+		adapter.get('/replaced', async (_req, ctx) => {
+			await adapter.reply(
+				ctx,
+				new ReadableStream({ start: c => c.enqueue('queued') })
+			)
+			await adapter.reply(ctx, 'replaced', 500)
+		})
+
+		const response = await adapter.hono.request('/replaced', {}, bunServer)
+
+		await expect(response.text()).resolves.toBe('replaced')
+		expect(bunServer.timeout).not.toHaveBeenCalled()
 	})
 
 	test('keeps the Bun idle timeout for a plain reply', async () => {

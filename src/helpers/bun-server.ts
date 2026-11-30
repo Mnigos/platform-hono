@@ -6,6 +6,7 @@ interface BunServerBindings {
 }
 
 const IDLE_TIMEOUTS = new WeakMap<object, number>()
+const SUSPENDED_REQUESTS = new WeakSet<Request>()
 
 /**
  * Returns the `Bun.serve` server Hono receives as `env` when the adapter runs
@@ -29,15 +30,18 @@ export function setBunIdleTimeout(server: object, seconds: number) {
  * Lifts Bun's idle timeout for a streamed response, so a stream that writes
  * nothing for longer than `idleTimeout` is not cut. Bun keeps the lifted
  * timeout on the keep-alive connection after the response, so call the
- * returned function before the stream closes to restore the server's timeout.
- * It does nothing once the response has completed.
+ * returned function before the stream closes to restore the server's timeout;
+ * Bun ignores it once the response has completed. Returns nothing outside
+ * Bun and when the request's timeout is already lifted, so only the first
+ * caller restores it.
  */
 export function suspendBunIdleTimeout(
 	ctx: Context,
 	request: Request = ctx.req.raw
 ) {
 	const server = getBunServer(ctx)
-	if (!server) return
+	if (!server || SUSPENDED_REQUESTS.has(request)) return
+	SUSPENDED_REQUESTS.add(request)
 	server.timeout(request, 0)
 	const idleTimeout = IDLE_TIMEOUTS.get(server)
 	if (idleTimeout === undefined) return
