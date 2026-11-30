@@ -6,13 +6,21 @@ import {
 	Get,
 	Header,
 	type MessageEvent,
+	type MiddlewareConsumer,
 	Module,
+	type NestModule,
 	Sse,
 	StreamableFile,
 } from '@nestjs/common'
 import { NestFactory } from '@nestjs/core'
 import { Observable } from 'rxjs'
 import { HonoAdapter } from '../../src'
+
+interface SseWritable {
+	end(chunk: string): void
+	write(chunk: string): void
+	writeHead(statusCode: number, headers: Record<string, string>): void
+}
 
 interface KeepAliveResult {
 	closedBeforeDeadline: boolean
@@ -93,8 +101,19 @@ class SilentStreamController {
 	}
 }
 
+/** Writes a silent SSE stream from Nest middleware, outside any route. */
+function writeSilentSse(_req: unknown, res: { raw: SseWritable }) {
+	res.raw.writeHead(200, { 'content-type': 'text/event-stream' })
+	res.raw.write('data: first\n\n')
+	setTimeout(() => res.raw.end('data: late\n\n'), silenceMs)
+}
+
 @Module({ controllers: [SilentStreamController] })
-class SilentStreamModule {}
+class SilentStreamModule implements NestModule {
+	configure(consumer: MiddlewareConsumer) {
+		consumer.apply(writeSilentSse).forRoutes('silent/middleware-sse')
+	}
+}
 
 async function startSilentApp() {
 	const adapter = new HonoAdapter({ bun: { idleTimeout: 1 } })
@@ -142,12 +161,14 @@ describe.runIf(isBunRuntime)('Bun idle timeout for streamed responses', () => {
 
 		try {
 			const bodies = await Promise.all(
-				['sse', 'web', 'node', 'file', 'response'].map(async path => {
-					const response = await fetch(
-						`http://127.0.0.1:${port}/silent/${path}`
-					)
-					return response.text()
-				})
+				['sse', 'middleware-sse', 'web', 'node', 'file', 'response'].map(
+					async path => {
+						const response = await fetch(
+							`http://127.0.0.1:${port}/silent/${path}`
+						)
+						return response.text()
+					}
+				)
 			)
 
 			for (const body of bodies) expect(body).toContain('late')
@@ -162,9 +183,13 @@ describe.runIf(isBunRuntime)('Bun idle timeout for streamed responses', () => {
 
 		try {
 			const results = await Promise.all(
-				['/silent/sse', '/silent/web', '/silent/response', '/silent/json'].map(
-					path => requestOnKeepAliveSocket(port, path)
-				)
+				[
+					'/silent/sse',
+					'/silent/middleware-sse',
+					'/silent/web',
+					'/silent/response',
+					'/silent/json',
+				].map(path => requestOnKeepAliveSocket(port, path))
 			)
 
 			for (const { closedBeforeDeadline, response } of results) {
