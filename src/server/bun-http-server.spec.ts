@@ -1,5 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { Server as TlsServer } from 'node:tls'
+import type { Context } from 'hono'
+import { suspendBunIdleTimeout } from '../helpers/bun-server'
 import { BunHttpServer, toBunTlsOptions } from './bun-http-server'
 
 interface FakeBunServer {
@@ -89,6 +91,27 @@ describe('BunHttpServer', () => {
 			unix: '/tmp/platform-hono.sock',
 		})
 		expect(server.address()).toBe('/tmp/platform-hono.sock')
+	})
+
+	test.each([
+		['a port', 4321, 45, 45],
+		['a unix socket', '/tmp/platform-hono.sock', 45, 0],
+	] as const)('records the idle timeout to restore after a stream on %s', (_name, port, idleTimeout, restored) => {
+		const timeout = vi.fn()
+		const { bunServer } = stubBunServe()
+		Object.assign(bunServer, { requestIP: () => null, timeout })
+		const raw = new Request('http://localhost/events')
+
+		new BunHttpServer(fetchHandler, { idleTimeout }).listen(port)
+		suspendBunIdleTimeout({
+			env: bunServer,
+			req: { raw },
+		} as unknown as Context)?.()
+
+		expect(timeout.mock.calls).toEqual([
+			[raw, 0],
+			[raw, restored],
+		])
 	})
 
 	test('emits Bun.serve startup errors asynchronously', async () => {
