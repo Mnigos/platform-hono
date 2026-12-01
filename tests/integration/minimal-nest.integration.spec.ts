@@ -3,6 +3,7 @@ import { Agent, request, type Server } from 'node:http'
 import { Server as HttpsServer, get as httpsGet } from 'node:https'
 import type { Socket } from 'node:net'
 import { join } from 'node:path'
+import { RouterResponseController } from '@nestjs/core/router/router-response-controller'
 import { HonoAdapter } from '../../src'
 import {
 	getActiveSseSubscriptions,
@@ -12,6 +13,17 @@ import {
 import { createSelfSignedCertificate } from './fixtures/self-signed-certificate'
 
 const isBunRuntime = 'Bun' in globalThis
+
+/**
+ * NestJS 12.6 streams a returned Node.js stream through its router and infers
+ * the content type from the first chunk, `text/plain` for a string. Earlier
+ * versions pass the stream to the adapter, which sends `application/octet-stream`.
+ */
+const directStringStreamContentType =
+	typeof (RouterResponseController.prototype as { stream?: unknown }).stream ===
+	'function'
+		? 'text/plain; charset=utf-8'
+		: 'application/octet-stream'
 
 function delay(ms: number) {
 	return new Promise(resolve => setTimeout(resolve, ms))
@@ -698,7 +710,7 @@ describe('minimal Nest integration', () => {
 			)
 			expect(directNodeResponse.status).toBe(200)
 			expect(directNodeResponse.headers.get('content-type')).toBe(
-				'application/octet-stream'
+				directStringStreamContentType
 			)
 			await expect(directNodeResponse.text()).resolves.toBe(
 				'direct node stream'
