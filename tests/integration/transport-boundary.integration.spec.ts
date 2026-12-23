@@ -4,6 +4,8 @@ import { HonoAdapter } from '../../src'
 import { startApp } from './fixtures/minimal-nest-app'
 
 const isBunRuntime = 'Bun' in globalThis
+// Longest idle wait for a raw reply before the socket is torn down.
+const RAW_TIMEOUT_MS = 5000
 
 interface RawResponse {
 	body: string
@@ -13,13 +15,19 @@ interface RawResponse {
 
 /**
  * Sends a raw HTTP request over TCP, so request targets, `Host`, and
- * repeated headers reach the server exactly as written.
+ * repeated headers reach the server exactly as written. Every request asks
+ * the server to close the connection (`Connection: close`, or HTTP/1.0
+ * without keep-alive), so the client never half-closes: Bun.serve can drop a
+ * request whose FIN arrives with it before replying.
  */
 function sendRaw(baseUrl: string, text: string) {
 	const { hostname, port } = new URL(baseUrl)
 	return new Promise<RawResponse>((resolve, reject) => {
-		const socket = connect(Number(port), hostname, () => socket.end(text))
+		const socket = connect(Number(port), hostname, () => socket.write(text))
 		let received = ''
+		socket.setTimeout(RAW_TIMEOUT_MS, () =>
+			socket.destroy(new Error('Raw request timed out'))
+		)
 		socket.setEncoding('utf8')
 		socket.on('data', chunk => {
 			received += chunk
