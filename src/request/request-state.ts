@@ -1,5 +1,5 @@
 import type { Context } from 'hono'
-import { isPathMatch } from '../helpers/path-matching'
+import { isAnyPathMatch } from '../helpers/path-matching'
 import { getNestHonoRequest, type NestHonoRequest } from '../helpers/request'
 import type { HonoAdapterOptions } from '../options'
 import { trackContext } from '../response/context-tracking'
@@ -135,9 +135,10 @@ export function getRequestState(ctx: Context, options: HonoAdapterOptions) {
  * Whether `skipBodyParserFor` matches the request path, computed once.
  */
 export function shouldSkipBodyParser(state: RequestState) {
-	state.skipBodyParser ??= (state.options.skipBodyParserFor ?? []).some(path =>
-		isPathMatch(state.pathname, path)
-	)
+	const { skipBodyParserFor } = state.options
+	state.skipBodyParser ??=
+		skipBodyParserFor !== undefined &&
+		isAnyPathMatch(state.pathname, skipBodyParserFor)
 	return state.skipBodyParser
 }
 

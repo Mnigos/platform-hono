@@ -1,4 +1,5 @@
 import type { Context, ErrorHandler, Hono, NotFoundHandler } from 'hono'
+import { flushAdapterHeaders } from '../response/adapter-headers'
 import { type RouteHandlerOptions, runRoute } from '../routing/route-invoker'
 
 interface HonoWithErrorHandler {
@@ -135,6 +136,8 @@ export abstract class FastExchange {
 		let response: Response
 		try {
 			if (!ctx.finalized) throw new Error(NOT_FINALIZED)
+			// As the request layer does after `next()` on the Hono path.
+			flushAdapterHeaders(ctx)
 			response = ctx.res
 		} catch (error) {
 			this.handleError(error)

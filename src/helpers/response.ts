@@ -1,7 +1,14 @@
 import { Readable } from 'node:stream'
 import { StreamableFile } from '@nestjs/common'
 import type { Context } from 'hono'
-import { getUntouchedTracking } from '../response/context-tracking'
+import { applyAdapterHeaders } from '../response/adapter-headers'
+import {
+	drainAdapterHeaders,
+	getBufferedHeader,
+	isTrackedContext,
+	takeAdapterHeaders,
+} from '../response/context-tracking'
+import { buildDirectResponse } from '../response/direct-response'
 import {
 	createFetchResponse,
 	createNodeStreamResponse,
@@ -9,10 +16,7 @@ import {
 	createStreamResponse,
 	getClientSocket,
 } from '../response/stream-response'
-import {
-	getLightweightResponse,
-	withLightweightResponse,
-} from '../server/node-response'
+import { withLightweightResponse } from '../server/node-response'
 
 /**
  * The response stored on a context and the response it was built from.
@@ -30,12 +34,6 @@ class FinalizedResponse {
 }
 
 const FINALIZED_RESPONSE = Symbol('platformHonoFinalizedResponse')
-/**
- * `Content-Type` of direct JSON replies built with the native `Response`,
- * which copies init headers, so one `Headers` instance serves every reply and
- * spares converting a header object per reply.
- */
-const JSON_HEADERS = new Headers({ 'content-type': 'application/json' })
 const FINALIZE_LISTENERS = Symbol('platformHonoFinalizeListeners')
 
 interface FinalizableContext extends Context {
@@ -55,13 +53,34 @@ export function onResponseFinalized(ctx: Context, listener: () => void) {
 	return () => listeners.delete(listener)
 }
 
-/**
- * Reads `ctx.res` once so Hono creates its response from the headers prepared
- * with `ctx.header()`; Hono's `res` setter then merges them into the
- * response assigned next.
- */
+/** Reads `ctx.res`, so Hono creates it from the prepared headers. */
 function materializeContextResponse(ctx: Context) {
 	return ctx.res
+}
+
+/**
+ * Stores a response built elsewhere (a native `Response`, a fetch body, a
+ * static file) on the context, merging the headers set with `ctx.header()`
+ * into it. On a tracked context the adapter's `res` setter merges them as
+ * defaults (see `mergeContextHeaders`). Elsewhere `ctx.res` is read first, so
+ * Hono's setter merges the headers prepared with `ctx.header()` instead of
+ * dropping them.
+ */
+function storeForeignResponse(ctx: Context, response: Response) {
+	if (!isTrackedContext(ctx)) materializeContextResponse(ctx)
+	ctx.res = response
+	return ctx.res
+}
+
+/**
+ * Cancels the unread stream of a response that a new one replaced before it
+ * was sent, so its client-disconnect listeners on a keep-alive socket are
+ * removed instead of waiting for the socket to close.
+ */
+function cancelSupersededBody(previous: Response, current: Response) {
+	const { body } = previous
+	if (!body || body === current.body || body.locked) return
+	body.cancel().catch(() => undefined)
 }
 
 /**
@@ -69,8 +88,9 @@ function materializeContextResponse(ctx: Context) {
  * middleware pipeline. Pass `includesContextHeaders` for responses built with
  * `ctx.body()`/`ctx.newResponse()`, which already carry the context headers,
  * so Hono does not copy the response to merge the same headers again. Other
- * responses (a native `Response`, a fetch body) first materialize `ctx.res`,
- * so headers set with `ctx.header()` are merged into them.
+ * responses (a native `Response`, a fetch body) are merged with the headers
+ * set with `ctx.header()`. Headers the adapter buffered while the context
+ * stayed untouched are applied once, as defaults (see `applyAdapterHeaders`).
  */
 export function finalizeResponse(
 	ctx: Context,
@@ -86,10 +106,22 @@ export function finalizeResponse(
 		return finalized.response
 	}
 
-	if (includesContextHeaders) ctx.res = undefined
-	else materializeContextResponse(ctx)
-	ctx.res = response
-	const contextResponse = ctx.res
+	const buffered = takeAdapterHeaders(ctx)
+	let contextResponse: Response
+	if (includesContextHeaders) {
+		ctx.res = undefined
+		ctx.res = response
+		contextResponse = ctx.res
+	} else contextResponse = storeForeignResponse(ctx, response)
+	if (buffered)
+		contextResponse = applyAdapterHeaders(
+			ctx,
+			contextResponse,
+			buffered,
+			includesContextHeaders
+		)
+	if (finalized && finalized.response !== contextResponse)
+		cancelSupersededBody(finalized.response, contextResponse)
 	finalizable[FINALIZED_RESPONSE] = new FinalizedResponse(
 		contextResponse,
 		response
@@ -116,24 +148,18 @@ class BuiltResponse {
 	}
 }
 
-/** `ResponseInit` of a direct reply, kept by `@hono/node-server`'s response. */
-class DirectResponseInit implements ResponseInit {
-	headers?: ResponseInit['headers']
-	status: number
-
-	constructor(status: number, headers?: ResponseInit['headers']) {
-		this.headers = headers
-		this.status = status
-	}
-}
-
 const fromContext = (response: Response) => new BuiltResponse(true, response)
 
 const fromElsewhere = (response: Response) => new BuiltResponse(false, response)
 
 function buildResponse(ctx: Context, body?: unknown): BuiltResponse {
+	// Checked first: buffered headers stay defaults under a foreign
+	// response's own (see `applyAdapterHeaders`).
 	if (body instanceof Response)
 		return fromElsewhere(createFetchResponse(ctx, body))
+	// A buffered Content-Type decides how the body is serialized, so the
+	// buffer moves into Hono's store first, as on a `ctx.res` read.
+	if (getBufferedHeader(ctx, 'content-type') !== null) drainAdapterHeaders(ctx)
 
 	if (body instanceof StreamableFile)
 		return fromContext(createStreamableFileResponse(ctx, body))
@@ -151,7 +177,11 @@ function buildResponse(ctx: Context, body?: unknown): BuiltResponse {
 		return fromElsewhere(ctx.res)
 	}
 
-	const directResponse = buildDirectResponse(ctx, body)
+	const directResponse = buildDirectResponse(
+		ctx,
+		body,
+		contextsWithHeaders.has(ctx)
+	)
 	if (directResponse) return fromContext(directResponse)
 
 	if (typeof body === 'object' && !(body instanceof Buffer))
@@ -165,40 +195,6 @@ function buildResponse(ctx: Context, body?: unknown): BuiltResponse {
 				? ctx.newResponse(null)
 				: ctx.body(body as unknown as string)
 		)
-	)
-}
-
-/**
- * Builds string and JSON replies directly while no middleware or handler has
- * touched the Hono response state, which gives the same response as Hono's
- * `ctx.body()`/`ctx.newResponse()` without merging empty header sets. On
- * Node.js the plain header object lets `@hono/node-server` write the head
- * without converting a `Headers` instance. The header object is created per
- * response because `@hono/node-server` adds `Content-Length` to it; the
- * native `Response` (Bun, direct `hono.fetch()` calls) copies the shared
- * `JSON_HEADERS` instead.
- */
-function buildDirectResponse(ctx: Context, body: unknown) {
-	const isJson = typeof body === 'object' && !(body instanceof Buffer)
-	if (!(isJson || typeof body === 'string')) return
-	const tracking = getUntouchedTracking(ctx)
-	if (!tracking || contextsWithHeaders.has(ctx)) return
-	const ResponseClass = getClientSocket(ctx)
-		? getLightweightResponse()
-		: Response
-	const status = tracking.statusCode ?? 200
-	if (!isJson)
-		return new ResponseClass(body as string, new DirectResponseInit(status))
-	if (ResponseClass === Response)
-		return new Response(
-			JSON.stringify(body),
-			new DirectResponseInit(status, JSON_HEADERS)
-		)
-	const headers: Record<string, string> = Object.create(Object.prototype)
-	headers['content-type'] = 'application/json'
-	return new ResponseClass(
-		JSON.stringify(body),
-		new DirectResponseInit(status, headers)
 	)
 }
 

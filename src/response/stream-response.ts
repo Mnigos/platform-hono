@@ -12,6 +12,8 @@ interface NodeRequestEnvironment {
 	incoming?: { socket?: SocketLike }
 }
 
+const textEncoder = new TextEncoder()
+
 function setStreamableFileHeader(
 	headers: Headers,
 	name: string,
@@ -22,7 +24,7 @@ function setStreamableFileHeader(
 }
 
 function toUint8Array(chunk: unknown) {
-	if (typeof chunk === 'string') return new TextEncoder().encode(chunk)
+	if (typeof chunk === 'string') return textEncoder.encode(chunk)
 	if (chunk instanceof Uint8Array) return chunk
 	if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk)
 

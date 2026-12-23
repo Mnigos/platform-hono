@@ -415,4 +415,29 @@ describe('response helpers', () => {
 		expect(ctx.res.status).toBe(response.status)
 		await expect(response.text()).resolves.toBe('hello')
 	})
+	test('cancels an unread stream reply that a later reply replaced', async () => {
+		const socket = new EventEmitter()
+		const cancel = vi.fn()
+		const ctx = await getContext({ incoming: { socket } })
+		const before = socket.listenerCount('close')
+
+		getFinalizedResponse(ctx, new ReadableStream({ cancel }))
+		expect(socket.listenerCount('close')).toBe(before + 1)
+		const replaced = getFinalizedResponse(ctx, 'replaced')
+		await delay(0)
+
+		expect(cancel).toHaveBeenCalledOnce()
+		expect(socket.listenerCount('close')).toBe(before)
+		await expect(replaced.text()).resolves.toBe('replaced')
+	})
+
+	test('keeps the stream of a reply that is finalized again', async () => {
+		const cancel = vi.fn()
+		const ctx = await getContext()
+
+		const response = getFinalizedResponse(ctx, new ReadableStream({ cancel }))
+		finalizeResponse(ctx, response)
+
+		expect(cancel).not.toHaveBeenCalled()
+	})
 })

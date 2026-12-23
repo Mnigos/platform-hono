@@ -1,6 +1,7 @@
 import type { Context, MiddlewareHandler } from 'hono'
 import { runSecurityHooks, type SecurityRequestHook } from '../helpers/nest-12'
 import type { HonoAdapterOptions } from '../options'
+import { flushAdapterHeaders } from '../response/adapter-headers'
 import { getNestRequest } from './nest-request'
 import { getRequestState } from './request-state'
 
@@ -13,21 +14,27 @@ export function prepareRequest(
 	options: HonoAdapterOptions,
 	securityHooks: readonly SecurityRequestHook[]
 ) {
-	getRequestState(ctx, options)
+	const state = getRequestState(ctx, options)
 	if (securityHooks.length > 0)
 		runSecurityHooks(ctx, getNestRequest(ctx.req), securityHooks)
+	return state
 }
 
 /**
  * Creates the adapter's first Hono layer, registered for every request before
- * any other middleware.
+ * any other middleware. Headers the adapter buffered that no reply took (a
+ * Hono handler or mounted Hono app answered, or the shutdown `503`) are put
+ * on the response once the rest of the chain finished.
  */
 export function createRequestLayer(
 	options: HonoAdapterOptions,
 	securityHooks: readonly SecurityRequestHook[]
 ): MiddlewareHandler {
 	return (ctx, next) => {
-		prepareRequest(ctx, options, securityHooks)
-		return next()
+		const state = prepareRequest(ctx, options, securityHooks)
+		return next().then(result => {
+			if (state.adapterHeaders) flushAdapterHeaders(ctx)
+			return result
+		})
 	}
 }

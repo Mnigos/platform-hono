@@ -26,7 +26,10 @@ function createContexts(
 		remoteAddress: '127.0.0.1',
 	})
 	const env = withSocket
-		? { incoming: { headers: {}, socket }, outgoing: new EventEmitter() }
+		? {
+				incoming: { headers: Object.fromEntries(request.headers), socket },
+				outgoing: new EventEmitter(),
+			}
 		: { requestIP: () => ({ address: '192.0.2.1' }), timeout: () => undefined }
 	const matchResult = hono.router.match('GET', path)
 	const contextOptions = new ContextOptionsRecord(
