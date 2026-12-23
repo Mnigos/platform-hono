@@ -1,7 +1,8 @@
 import type { Context } from 'hono'
 import { getLightweightResponse } from '../server/node-response'
-import { type AdapterHeader, getUntouchedTracking } from './context-tracking'
+import { AdapterHeader, getUntouchedTracking } from './context-tracking'
 import { getClientSocket } from './stream-response'
+import { mergeVary } from './vary'
 
 /**
  * `Content-Type` of direct JSON replies built with the native `Response`,
@@ -13,10 +14,16 @@ const JSON_HEADERS = new Headers({ 'content-type': 'application/json' })
 class DirectResponseInit implements ResponseInit {
 	headers?: ResponseInit['headers']
 	status: number
+	statusText?: string
 
-	constructor(status: number, headers?: ResponseInit['headers']) {
+	constructor(
+		status: number,
+		headers?: ResponseInit['headers'],
+		statusText?: string
+	) {
 		this.headers = headers
 		this.status = status
+		if (statusText !== undefined) this.statusText = statusText
 	}
 }
 
@@ -37,19 +44,33 @@ function createDirectHeaders(
 ): DirectHeaders {
 	const headers: Record<string, string> = Object.create(Object.prototype)
 	for (const { name, value } of buffered) {
-		if (name in headers) return createHeaderPairs(buffered, contentType)
-		headers[name] = value
+		if (name === 'vary') headers.vary = mergeVary(headers.vary, value)
+		else if (name in headers) return createHeaderPairs(buffered, contentType)
+		else headers[name] = value
 	}
 	if (contentType) headers['content-type'] = contentType
 	return headers
 }
 
+/**
+ * The pairs of `createDirectHeaders()`: every buffered header in order, with
+ * the `Vary` values merged into the first `Vary` pair, so tokens are not
+ * repeated across lines.
+ */
 function createHeaderPairs(
 	buffered: readonly AdapterHeader[],
 	contentType: string | undefined
 ) {
 	const pairs: [string, string][] = []
-	for (const { name, value } of buffered) pairs.push([name, value])
+	let vary: [string, string] | undefined
+	for (const { name, value } of buffered) {
+		if (name !== 'vary') pairs.push([name, value])
+		else if (vary) vary[1] = mergeVary(vary[1], value)
+		else {
+			vary = [name, mergeVary(value)]
+			pairs.push(vary)
+		}
+	}
 	if (contentType) pairs.push(['content-type', contentType])
 	return pairs
 }
@@ -118,5 +139,84 @@ export function buildDirectResponse(
 	return new ResponseClass(
 		JSON.stringify(body),
 		new DirectResponseInit(status, headers)
+	)
+}
+
+/** Headers a bodiless reply drops, as Hono's CORS preflight does. */
+function isBodyHeader({ name }: AdapterHeader) {
+	return name === 'content-type' || name === 'content-length'
+}
+
+const SHUTDOWN_BODY = 'Service Unavailable'
+const CLOSE_CONNECTION = new AdapterHeader('connection', 'close', false)
+
+/**
+ * Builds the `return503OnClosing` `503` from the headers the adapter
+ * buffered, with `Connection: close` unless `closeConnection` is `false`
+ * (HTTP/2, which has no such header), the same way `buildEmptyResponse()`
+ * builds a preflight, so the Node.js fast path writes it directly. Returns
+ * `undefined` for a context something touched already.
+ */
+export function buildShutdownResponse(ctx: Context, closeConnection: boolean) {
+	const tracking = getUntouchedTracking(ctx)
+	if (!tracking) return
+	const buffered: AdapterHeader[] = closeConnection ? [CLOSE_CONNECTION] : []
+	for (const header of tracking.adapterHeaders ?? [])
+		if (!(isBodyHeader(header) || header.name === 'connection'))
+			buffered.push(header)
+	tracking.adapterHeaders = undefined
+	const ResponseClass = getClientSocket(ctx)
+		? getLightweightResponse()
+		: Response
+	const contentType = ResponseClass === Response ? undefined : TEXT_CONTENT_TYPE
+	return new ResponseClass(
+		SHUTDOWN_BODY,
+		new DirectResponseInit(
+			503,
+			buffered.length || contentType
+				? createDirectHeaders(buffered, contentType)
+				: undefined
+		)
+	)
+}
+
+/**
+ * Builds a reply without a body (a CORS preflight) from the headers the
+ * adapter buffered, without `Content-Type` or `Content-Length`, like
+ * `buildDirectResponse` does for string replies, so the Node.js fast path
+ * writes it directly. A context something touched already gets the reply
+ * from Hono's store.
+ */
+export function buildEmptyResponse(
+	ctx: Context,
+	status: number,
+	statusText?: string
+) {
+	const tracking = getUntouchedTracking(ctx)
+	if (!tracking) {
+		const response = ctx.newResponse(null, status as never)
+		response.headers.delete('content-length')
+		response.headers.delete('content-type')
+		if (statusText === undefined) return response
+		return new Response(null, {
+			headers: response.headers,
+			status,
+			statusText,
+		})
+	}
+	const buffered = tracking.adapterHeaders?.filter(
+		header => !isBodyHeader(header)
+	)
+	tracking.adapterHeaders = undefined
+	const ResponseClass = getClientSocket(ctx)
+		? getLightweightResponse()
+		: Response
+	return new ResponseClass(
+		null,
+		new DirectResponseInit(
+			status,
+			buffered?.length ? createDirectHeaders(buffered, undefined) : undefined,
+			statusText
+		)
 	)
 }

@@ -1,6 +1,7 @@
 import { request } from 'node:http'
 import { Readable } from 'node:stream'
 import type { NestApplicationOptions } from '@nestjs/common'
+import type { CustomOrigin } from '@nestjs/common/interfaces/external/cors-options.interface'
 import type { Context } from 'hono'
 import { HonoAdapter } from '../../src'
 import type { Nest12ApplicationOptions } from '../../src/helpers/nest-12'
@@ -34,6 +35,14 @@ function getRequestLayerSpy() {
 }
 
 const isBunRuntime = 'Bun' in globalThis
+const allowEveryOrigin: CustomOrigin = (_origin, callback) =>
+	callback(null, true)
+/**
+ * Node's HTTP client sends an empty POST with `Content-Length: 0`: Bun
+ * exposes no body for it, so the Bun fast path serves it, while on Node.js
+ * any `Content-Length` keeps a request on `@hono/node-server`.
+ */
+const servesEmptyPostFast = isBunRuntime
 const LOOPBACK = /127\.0\.0\.1$/
 
 // A fixed Host also makes ephemeral ports above node-server's verbatim range
@@ -142,10 +151,12 @@ describe('fast path HTTP integration', () => {
 			expect(response.status).toBe(200)
 			await expect(response.json()).resolves.toEqual({
 				served: true,
-				ownHeaders: method === 'post',
+				ownHeaders: method === 'post' && !servesEmptyPostFast,
 			})
 			expect(fetchSpy).not.toHaveBeenCalled()
-			expect(requestLayerSpy).toHaveBeenCalledTimes(method === 'post' ? 1 : 0)
+			expect(requestLayerSpy).toHaveBeenCalledTimes(
+				method === 'post' && !servesEmptyPostFast ? 1 : 0
+			)
 		} finally {
 			await app.close()
 		}
@@ -203,19 +214,18 @@ describe('fast path HTTP integration', () => {
 			expect(response.status).toBe(status)
 			if (body === undefined) await response.arrayBuffer()
 			else await expect(response.text()).resolves.toBe(body)
-			expect(requestLayerSpy).toHaveBeenCalledOnce()
+			expect(requestLayerSpy).toHaveBeenCalledTimes(
+				method === 'POST' && servesEmptyPostFast ? 0 : 1
+			)
 		} finally {
 			await app.close()
 		}
 	})
 
 	test.each([
-		'cors',
-		'app.use',
-		'hono.use',
-		'getPath',
 		'closing',
-	] as const)('disables fast dispatch with %s', async reason => {
+		'static cors',
+	] as const)('keeps fast dispatch with %s', async reason => {
 		const adapter = new HonoAdapter()
 		const requestLayerSpy = getRequestLayerSpy()
 		const app = await startApp(
@@ -225,18 +235,39 @@ describe('fast path HTTP integration', () => {
 						NestApplicationOptions)
 				: {},
 			nest => {
-				if (reason === 'cors') nest.enableCors()
-				if (reason === 'app.use')
-					nest.use((_req: unknown, _res: unknown, next: () => void) => next())
-				if (reason === 'hono.use') adapter.hono.use((_ctx, next) => next())
-				if (reason === 'getPath') {
-					const getPath = adapter.hono.getPath
-					Object.defineProperty(adapter.hono, 'getPath', {
-						value: (req: Request) => getPath(req),
-					})
-				}
+				if (reason === 'static cors') nest.enableCors()
 			}
 		)
+		try {
+			const response = await fetchLocal(`${app.baseUrl}/returns/string`)
+			await expect(response.text()).resolves.toBe('plain string')
+			expect(requestLayerSpy).not.toHaveBeenCalled()
+		} finally {
+			await app.close()
+		}
+	})
+
+	test.each([
+		'dynamic cors',
+		'app.use',
+		'hono.use',
+		'getPath',
+	] as const)('disables fast dispatch with %s', async reason => {
+		const adapter = new HonoAdapter()
+		const requestLayerSpy = getRequestLayerSpy()
+		const app = await startApp(adapter, {}, nest => {
+			if (reason === 'dynamic cors')
+				nest.enableCors({ origin: allowEveryOrigin })
+			if (reason === 'app.use')
+				nest.use((_req: unknown, _res: unknown, next: () => void) => next())
+			if (reason === 'hono.use') adapter.hono.use((_ctx, next) => next())
+			if (reason === 'getPath') {
+				const getPath = adapter.hono.getPath
+				Object.defineProperty(adapter.hono, 'getPath', {
+					value: (req: Request) => getPath(req),
+				})
+			}
+		})
 		try {
 			const response = await fetchLocal(`${app.baseUrl}/returns/string`)
 			await expect(response.text()).resolves.toBe('plain string')

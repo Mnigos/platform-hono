@@ -16,7 +16,7 @@ export type NestCorsOptions = Exclude<
 >
 type StaticOrigin = Exclude<CorsOptions['origin'], CustomOrigin>
 
-function normalizeCorsList(value?: string | string[]) {
+export function normalizeCorsList(value?: string | string[]) {
 	if (!value) return
 	return Array.isArray(value)
 		? value
