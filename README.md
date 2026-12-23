@@ -101,16 +101,40 @@ app.
 
 Bun closes connections that stay idle, including slow handlers that have not
 written a byte yet. The adapter sets Bun's `idleTimeout` to its maximum of 255
-seconds and disables it for `@Sse()` streams. Change it with `bun.idleTimeout`
-(`0` disables it):
+seconds and disables it for `@Sse()` streams. Load balancers commonly close
+idle keep-alive connections after 60 seconds; a shorter server timeout lets
+Bun close a connection the balancer is about to reuse, which the client sees
+as a 502. The long default also keeps a slow handler from being cut off before
+it writes its first byte. Change it with `bun.idleTimeout` (`0` disables it):
 
 ```ts
 new HonoAdapter({ bun: { idleTimeout: 60 } })
 ```
 
+A long idle timeout also keeps slow clients connected longer. Put slow-client
+(Slowloris) protection at the edge, in the load balancer or reverse proxy in
+front of the app.
+
 Request size limits are enforced by the adapter on both runtimes. `Bun.serve`
 does not expose `GET` and `HEAD` request bodies, so they are never parsed or
-limited on Bun. `req.on('close')` fires when the client disconnects; on Bun it
+limited on Bun. `Bun.serve` itself accepts any body size by default, so the
+adapter answers oversized bodies with Nest's 413 error, CORS, and security
+headers. Set `bun.maxRequestBodySize` (bytes, a positive integer) to also cap
+bodies in Bun; Bun answers a body above it with its own bare 413:
+
+```ts
+new HonoAdapter({ bun: { maxRequestBodySize: 50 * 1024 * 1024 } })
+```
+
+On the supported Bun 1.3 releases this cap is checked against the declared
+`Content-Length` before dispatch, so a streamed (chunked) body is still
+limited by the adapter's `bodyLimit` and `requestSizeLimits`. Keep those set.
+
+The adapter answers a request Bun cannot build a valid absolute URL for, such
+as one with a malformed `Host` header (`bad host`, `[::1`, `host:99999`) or an
+HTTP/1.0 request without `Host`, with `400 Bad Request` before the app sees
+it. Errors that escape the app are answered with
+a plain `500 Internal Server Error`, never Bun's development error page. `req.on('close')` fires when the client disconnects; on Bun it
 does not fire after a completed response.
 
 Inside Hono handlers on Bun, `c.env` is the `Bun.serve` server, so
@@ -146,6 +170,32 @@ const app = await NestFactory.create(AppModule, new HonoAdapter(), {
 	bodyParser: false,
 })
 ```
+
+Body limits run in an adapter layer that comes before every middleware,
+route, and mounted Hono app, wherever they are registered. In a common setup
+the parsers run in that same layer, so middleware already sees `req.body`.
+When middleware or a Hono app is registered on the adapter before
+`initHttpServer()` (before `NestFactory.create()` or `app.init()`), the
+default parsers, and every parser registered from then on, are deferred to a
+layer added at initialization, so that middleware can still rewrite the
+request (its body or `Content-Type`) before they read it. A Nest route
+registered ahead of that layer parses the body itself before its handler
+runs. A parser added with `useBodyParser()` applies from the moment it is
+registered, before or after `NestFactory.create()`, also with
+`bodyParser: false`. The
+names `json` and `application/json`, `text` and `text/plain`, `urlencoded` and
+`application/x-www-form-urlencoded`, and `raw` and `application/octet-stream`
+are one parser each: `text/plain` parses every `text/*` type, and the latest
+limit given for either name wins.
+
+When middleware replaces `ctx.req.raw` (to rewrite the URL or the body), the
+adapter checks the new request against the body limits again before the Nest
+handler runs, and parses its body again unless the middleware set `req.body`
+itself.
+
+A request that may carry a body (and any `HEAD` request a parser matches)
+with two `Content-Type` headers, or one whose value has a comma outside a
+quoted parameter (`application/json, text/plain`), is rejected with 400.
 
 ## Parser Skips
 
@@ -201,6 +251,16 @@ const adapter = new HonoAdapter({
 ```
 
 If multiple request size limits match, the longest matching path wins.
+
+A `useBodyParser()` limit (`app.useBodyParser('json', { limit: '100kb' })`)
+only lowers the limit for bodies of its type, also on `skipBodyParserFor`
+routes. It never raises `bodyLimit` or a matching `requestSizeLimits` entry;
+use `requestSizeLimits` for a route that needs a larger cap. When both limits
+are equal, the `requestSizeLimits` error message wins.
+
+A `Content-Length` that is not plain decimal digits (`10abc`, `-1`, `10, 20`)
+is never trusted: the adapter counts the body instead. HTTP/2 requests are
+always counted, since HTTP/2 can send a body without `Content-Length`.
 
 Malformed JSON and form bodies are rejected as bad requests. Payloads exceeding
 the configured limit are rejected as payload-too-large errors.

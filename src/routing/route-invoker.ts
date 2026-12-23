@@ -6,6 +6,7 @@ import {
 	onResponseFinalized,
 } from '../helpers/response'
 import type { HonoAdapterOptions } from '../options'
+import type { BodyLayer } from '../request/body-limit-middleware'
 import { getNestRequest } from '../request/nest-request'
 import { getRequestState } from '../request/request-state'
 import {
@@ -133,6 +134,11 @@ export function invokeHandler(
 
 export interface RouteHandlerOptions {
 	adapterOptions: HonoAdapterOptions
+	/**
+	 * Checks a `ctx.req.raw` that middleware replaced after the body layer
+	 * ran, before the handler reads it.
+	 */
+	bodyLayer?: BodyLayer
 	optionalParameterSuffixes?: OptionalParameterSuffix[]
 	routeHandler: RequestHandler
 	waitForNext?: boolean
@@ -148,7 +154,10 @@ const NO_SUFFIXES: OptionalParameterSuffix[] = []
  * Runs a Nest route or middleware handler for a Hono context: sets request
  * params, calls the handler, and reports the finalized response through
  * `resolve` once the handler finishes or an SSE stream starts, or the error
- * through `reject`. `isLastLayer` tells that no later layer sets params.
+ * through `reject`. `isLastLayer` tells that no later layer sets params. A
+ * `ctx.req.raw` middleware replaced since the body layer ran has its body
+ * limits enforced (and its body parsed) first, and a route registered ahead
+ * of a deferred parse layer has its body parsed (`BodyLayer.prepare`).
  */
 export function runRoute(
 	ctx: Context,
@@ -158,9 +167,41 @@ export function runRoute(
 	reject: RejectRoute,
 	isLastLayer = false
 ) {
-	const { adapterOptions } = options
-	const state = getRequestState(ctx, adapterOptions)
+	const state = getRequestState(ctx, options.adapterOptions)
 	syncRawRequest(state)
+	const { bodyLayer } = options
+	if (bodyLayer) {
+		let pending: Promise<void> | undefined
+		try {
+			// Middleware (`waitForNext`) may still rewrite the request for the
+			// parsers deferred to a later layer, so only routes run them here.
+			pending = bodyLayer.prepare(ctx, state, !options.waitForNext)
+		} catch (error) {
+			reject(error)
+			return
+		}
+		if (pending) {
+			pending.then(
+				() =>
+					startRoute(ctx, state, options, next, resolve, reject, isLastLayer),
+				reject
+			)
+			return
+		}
+	}
+	startRoute(ctx, state, options, next, resolve, reject, isLastLayer)
+}
+
+function startRoute(
+	ctx: Context,
+	state: RequestState,
+	options: RouteHandlerOptions,
+	next: () => Promise<void>,
+	resolve: ResolveRoute,
+	reject: RejectRoute,
+	isLastLayer: boolean
+) {
+	const { adapterOptions } = options
 	setRouteParams(
 		state,
 		options.optionalParameterSuffixes ?? NO_SUFFIXES,

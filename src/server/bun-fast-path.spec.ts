@@ -1,6 +1,6 @@
 import { type ErrorHandler, Hono, type NotFoundHandler } from 'hono'
 import type { HonoAdapterOptions } from '../options'
-import { createBodyLimitMiddleware } from '../request/body-limit-middleware'
+import { BodyLayer } from '../request/body-limit-middleware'
 import { createRequestLayer } from '../request/request-layer'
 import type { RouteHandlerOptions } from '../routing/route-invoker'
 import { RouteRegistry } from '../routing/route-registry'
@@ -41,7 +41,7 @@ function fixture({
 		throw new Error('Supported Hono must pass the context probe')
 	const fastPath = new BunFastPath(options, ContextClass)
 	hono.use(requestLayer)
-	hono.use(createBodyLimitMiddleware({ adapterOptions }))
+	hono.use(new BodyLayer({ adapterOptions }).handler)
 	beforeRoute?.(options)
 	routes.register(method, '/users/:id', routeHandler)
 	hono.notFound(notFoundHandler)

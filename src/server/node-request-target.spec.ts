@@ -1,5 +1,11 @@
 import { getPath } from 'hono/utils/url'
-import { getVerbatimPath, isVerbatimHost } from './node-request-target'
+import {
+	getRawTargetPath,
+	getVerbatimPath,
+	guardRequestTarget,
+	isUnsafeRequestTarget,
+	isVerbatimHost,
+} from './node-request-target'
 
 describe('verbatim Node request targets', () => {
 	test.each([
@@ -57,5 +63,78 @@ describe('verbatim Node request targets', () => {
 		'example.com\\path',
 	])('requires fallback for host %s', host => {
 		expect(isVerbatimHost(host)).toBe(false)
+	})
+})
+
+describe('request target guard', () => {
+	test.each([
+		['/a/b', '/a/b'],
+		['/a/b?x=/../y#z', '/a/b'],
+		['/a#/../b', '/a'],
+		['http://host/a/b?x', '/a/b'],
+		['HTTPS://host:8443/a', '/a'],
+		['http://host?x=/../y', ''],
+		['http://host', ''],
+		['*', '*'],
+	])('reads the path of %s as %s', (target, path) => {
+		expect(getRawTargetPath(target)).toBe(path)
+	})
+
+	test.each([
+		'/a\\b',
+		'/a/../b',
+		'/a/..',
+		'..',
+		'/a/./b',
+		'/a/%2e%2e/b',
+		'/a/.%2e/b',
+		'/a/%2e./b',
+		'/a/%2E%2E/b',
+		'/a/%2e',
+		'http://host/a/../b',
+		'http://host/a\\b?x',
+	])('rejects %s', target => {
+		expect(isUnsafeRequestTarget('GET', target)).toBe(true)
+	})
+
+	test.each([
+		'/',
+		'/a?path=C:\\Users',
+		'/a?next=/../b',
+		'/.well-known/acme',
+		'/file/.json',
+		'/a/...',
+		'/a/..b',
+		'/a/.%2ex',
+		'/a%5Cb',
+		'/a/%2e%2fb',
+		'http://host?x=/../y',
+		undefined,
+	])('allows %s', target => {
+		expect(isUnsafeRequestTarget('GET', target)).toBe(false)
+	})
+
+	test('allows OPTIONS *', () => {
+		expect(isUnsafeRequestTarget('OPTIONS', '*')).toBe(false)
+	})
+
+	test('answers an unsafe target with 400 without calling the listener', () => {
+		const listener = vi.fn()
+		const writeHead = vi.fn()
+		const end = vi.fn()
+		const guarded = guardRequestTarget(listener)
+
+		guarded({ method: 'GET', url: '/a/../b' }, { end, writeHead })
+		guarded({ method: 'GET', url: '/a/b' }, { end, writeHead })
+
+		expect(writeHead).toHaveBeenCalledExactlyOnceWith(400, {
+			'content-length': 11,
+			'content-type': 'text/plain',
+		})
+		expect(end).toHaveBeenCalledExactlyOnceWith('Bad Request')
+		expect(listener).toHaveBeenCalledExactlyOnceWith(
+			{ method: 'GET', url: '/a/b' },
+			{ end, writeHead }
+		)
 	})
 })

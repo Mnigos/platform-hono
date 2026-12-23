@@ -1,0 +1,129 @@
+import { Hono } from 'hono'
+import { HonoAdapter } from '../../src'
+import { startApp } from './fixtures/minimal-nest-app'
+
+function postJson(baseUrl: string, path: string, body: string) {
+	return fetch(`${baseUrl}${path}`, {
+		body,
+		headers: { 'content-type': 'application/json' },
+		method: 'POST',
+	})
+}
+
+const largeJson = JSON.stringify({ text: 'x'.repeat(200) })
+
+describe('body layer over HTTP', () => {
+	test('applies a useBodyParser() limit registered before NestFactory.create()', async () => {
+		const adapter = new HonoAdapter()
+		adapter.useBodyParser('json', false, { limit: '32b' })
+		const app = await startApp(adapter)
+		try {
+			expect((await postJson(app.baseUrl, '/echo', largeJson)).status).toBe(413)
+			const small = await postJson(app.baseUrl, '/echo', '{"ok":true}')
+			expect(small.status).toBe(201)
+			await expect(small.json()).resolves.toMatchObject({ body: { ok: true } })
+		} finally {
+			await app.close()
+		}
+	})
+
+	test('rejects oversized malformed JSON with 413 under app.useBodyParser() after NestFactory.create()', async () => {
+		const app = await startApp(new HonoAdapter(), {}, nestApp => {
+			nestApp.useBodyParser('json', { limit: '10kb' })
+		})
+		try {
+			const response = await postJson(
+				app.baseUrl,
+				'/echo',
+				`{${'x'.repeat(20 * 1024)}`
+			)
+			expect(response.status).toBe(413)
+			const small = await postJson(app.baseUrl, '/echo', '{"ok":true}')
+			expect(small.status).toBe(201)
+		} finally {
+			await app.close()
+		}
+	})
+
+	test('merges application/json into the json parser', async () => {
+		const adapter = new HonoAdapter()
+		adapter.useBodyParser('application/json', true, { limit: '32b' })
+		const app = await startApp(adapter)
+		try {
+			expect((await postJson(app.baseUrl, '/echo', largeJson)).status).toBe(413)
+			const small = await postJson(app.baseUrl, '/echo', '{"ok":true}')
+			await expect(small.json()).resolves.toEqual({
+				body: { ok: true },
+				rawBody: '{"ok":true}',
+			})
+		} finally {
+			await app.close()
+		}
+	})
+
+	test('enforces bodyLimit for a Hono app mounted before NestFactory.create()', async () => {
+		const adapter = new HonoAdapter({ bodyLimit: 16 })
+		const subApp = new Hono()
+		subApp.post('/', async ctx => ctx.text(await ctx.req.text()))
+		adapter.hono.route('/mounted', subApp)
+		const app = await startApp(adapter)
+		try {
+			const large = await fetch(`${app.baseUrl}/mounted`, {
+				body: 'x'.repeat(100),
+				method: 'POST',
+			})
+			expect(large.status).toBe(413)
+			const small = await fetch(`${app.baseUrl}/mounted`, {
+				body: 'small',
+				method: 'POST',
+			})
+			await expect(small.text()).resolves.toBe('small')
+		} finally {
+			await app.close()
+		}
+	})
+
+	test('applies an explicit parser limit with bodyParser: false', async () => {
+		const app = await startApp(
+			new HonoAdapter(),
+			{ bodyParser: false },
+			nestApp => {
+				nestApp.useBodyParser('text', { limit: '4b' })
+			}
+		)
+		try {
+			const large = await fetch(`${app.baseUrl}/echo`, {
+				body: 'x'.repeat(10),
+				headers: { 'content-type': 'text/plain' },
+				method: 'POST',
+			})
+			expect(large.status).toBe(413)
+			const json = await postJson(app.baseUrl, '/echo', '{"ok":true}')
+			await expect(json.json()).resolves.toEqual({})
+		} finally {
+			await app.close()
+		}
+	})
+
+	test('parses the body of a request Hono middleware replaced', async () => {
+		const adapter = new HonoAdapter()
+		adapter.hono.use('/echo', async (ctx, next) => {
+			const original = ctx.req.raw
+			ctx.req.raw = new Request(original.url, {
+				body: '{"replaced":true}',
+				headers: original.headers,
+				method: original.method,
+			})
+			await next()
+		})
+		const app = await startApp(adapter)
+		try {
+			const response = await postJson(app.baseUrl, '/echo', '{"original":1}')
+			await expect(response.json()).resolves.toMatchObject({
+				body: { replaced: true },
+			})
+		} finally {
+			await app.close()
+		}
+	})
+})

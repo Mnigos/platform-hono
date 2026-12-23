@@ -15,6 +15,7 @@ export interface BunHttpServerOptions {
 	forceCloseConnections?: boolean
 	httpsOptions?: HttpsServerOptions
 	idleTimeout?: number
+	maxRequestBodySize?: number
 }
 
 const SUPPORTED_TLS_OPTIONS = new Set([
@@ -27,6 +28,86 @@ const SUPPORTED_TLS_OPTIONS = new Set([
 	'secureOptions',
 ])
 const PORT_REGEX = /^\d+$/
+/**
+ * A URL authority of a DNS host name whose last label starts with a letter,
+ * or a dotted IPv4 address with octets up to 255, with an optional port up to
+ * 65535, which needs no URL parsing. Anything else (numeric or hexadecimal
+ * last labels such as `999.999.999.999` or `0x1.2`, a trailing dot, userinfo,
+ * leading zeros, bracketed IPv6) is checked by parsing `request.url`.
+ */
+const COMMON_AUTHORITY_REGEX =
+	/^(?:(?:[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.)*[a-z](?:[a-z\d-]{0,61}[a-z\d])?|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))(?::(?:6553[0-5]|655[0-2]\d|65[0-4]\d{2}|6[0-4]\d{3}|[1-5]\d{4}|[1-9]\d{0,3}|0))?$/i
+
+/**
+ * Answers a request `Bun.serve` could not give a valid absolute URL, such as
+ * one with a malformed `Host` header or an HTTP/1.0 request without one. Bun
+ * passes those on with a relative `request.url`, which Hono would route by a
+ * truncated path, or, for some malformed hosts (`[::1`, `host:99999`), with
+ * an `http://` URL no URL parser accepts.
+ */
+function rejectInvalidUrl() {
+	return new Response('Bad Request', {
+		headers: { 'content-type': 'text/plain' },
+		status: 400,
+	})
+}
+
+/**
+ * Bun's `error` handler, for errors the `fetch` handler did not answer. It
+ * never exposes the error, unlike Bun's development error page.
+ */
+function respondInternalServerError() {
+	return new Response('Internal Server Error', {
+		headers: { 'content-type': 'text/plain' },
+		status: 500,
+	})
+}
+
+/**
+ * The authority of an absolute URL whose scheme ends at `schemeEnd`: the text
+ * up to the first `/`, `?`, or `#`.
+ */
+function getUrlAuthority(url: string, schemeEnd: number) {
+	let end = schemeEnd
+	while (end < url.length) {
+		const charCode = url.charCodeAt(end)
+		if (charCode === 47 || charCode === 63 || charCode === 35) break
+		end += 1
+	}
+	return url.slice(schemeEnd, end)
+}
+
+/**
+ * Whether `request.url` is an absolute `http`/`https` URL with a valid
+ * authority. A common authority (`localhost`, `example.com:3000`,
+ * `127.0.0.1`) is checked by a regular expression alone; any other one is
+ * checked by parsing the URL. The `Host` header is not consulted: the
+ * authority Hono routes by is the one in `request.url`.
+ */
+export function hasValidHttpUrl(request: Request) {
+	const { url } = request
+	let schemeEnd: number
+	if (url.startsWith('http://')) schemeEnd = 7
+	else if (url.startsWith('https://')) schemeEnd = 8
+	else return false
+	if (COMMON_AUTHORITY_REGEX.test(getUrlAuthority(url, schemeEnd))) return true
+	return URL.canParse(url)
+}
+
+/**
+ * Validates `bun.maxRequestBodySize`, which `Bun.serve` would otherwise
+ * coerce silently.
+ */
+export function getMaxRequestBodySize(value: number | undefined) {
+	if (value === undefined) return Number.MAX_SAFE_INTEGER
+	// `0` is not a valid cap: Bun reads it as "unset" and applies its own
+	// 128 MiB default.
+	if (!(Number.isSafeInteger(value) && value > 0))
+		throw new Error(
+			`Invalid bun.maxRequestBodySize: ${value}. Use a positive safe integer.`
+		)
+	return value
+}
 
 /**
  * Maps Nest `httpsOptions` to `Bun.serve` TLS options and rejects Node-only
@@ -64,13 +145,20 @@ export class BunHttpServer extends EventEmitter {
 	private readonly fetch: FetchHandler
 	private readonly forceCloseConnections: boolean
 	private readonly idleTimeout: number
+	private readonly maxRequestBodySize: number
 	private readonly tls?: Bun.TLSOptions
 
+	/**
+	 * `fetch` is wrapped once here, so every request, whether the fast path
+	 * or `hono.fetch()` (or its replacement) serves it, passes the URL check.
+	 */
 	constructor(fetch: FetchHandler, options: BunHttpServerOptions = {}) {
 		super()
-		this.fetch = fetch
+		this.fetch = (request, server) =>
+			hasValidHttpUrl(request) ? fetch(request, server) : rejectInvalidUrl()
 		this.forceCloseConnections = options.forceCloseConnections ?? false
 		this.idleTimeout = options.idleTimeout ?? DEFAULT_BUN_IDLE_TIMEOUT
+		this.maxRequestBodySize = getMaxRequestBodySize(options.maxRequestBodySize)
 		if (!options.httpsOptions) return
 		this.tls = toBunTlsOptions(options.httpsOptions)
 		Object.setPrototypeOf(this, BUN_HTTPS_SERVER_PROTOTYPE)
@@ -145,8 +233,10 @@ export class BunHttpServer extends EventEmitter {
 		hostname: string | undefined
 	): Bun.Serve.Options<undefined> {
 		const serverOptions = {
+			development: false,
+			error: respondInternalServerError,
 			fetch: this.fetch,
-			maxRequestBodySize: Number.MAX_SAFE_INTEGER,
+			maxRequestBodySize: this.maxRequestBodySize,
 			...(this.tls ? { tls: this.tls } : {}),
 		}
 		if (typeof port === 'string' && !PORT_REGEX.test(port)) {
@@ -159,6 +249,10 @@ export class BunHttpServer extends EventEmitter {
 			...(hostname ? { hostname } : {}),
 			idleTimeout: this.idleTimeout,
 			port: Number(port ?? 0),
+			// `development: false` (no Bun error page) would also turn
+			// `reusePort` on, letting a second server bind a port in use
+			// without `EADDRINUSE`, so it stays off as on Node.js.
+			reusePort: false,
 		}
 	}
 }
