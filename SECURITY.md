@@ -42,6 +42,35 @@ details in public discussions.
   `Content-Length` on the supported Bun 1.3 releases. Streamed (chunked)
   bodies rely on the adapter's `bodyLimit` and `requestSizeLimits`.
 
+- Security hook headers (`useSecurityHeaders()`, `enableCsrfProtection()`)
+  and headers set through the adapter are added to every response a request
+  gets once it reached the adapter: Nest replies, native `Response` objects
+  (`Response.redirect()` and `fetch()` responses included), mounted Hono apps
+  and Hono handlers, static files, error and not-found replies, and the
+  `return503OnClosing` `503`. Headers the response sets itself win, `Vary`
+  tokens are merged, and cookies are added to the response's own.
+- Static assets: every file is checked before it is opened. A path,
+  directory index file, or precompressed sidecar (`.br`, `.zst`, `.gz`) that
+  resolves outside the asset root, also through a symlink, is not served.
+  Dotfiles are ignored (not found) by default, in the request path, a
+  configured `path`, and the directory `index` file. Only a leading
+  `.well-known` segment is exempt, so `/.well-known/security.txt` is served
+  and `/.well-known/.secret` still follows `dotfiles`. Every precompressed
+  sidecar `serveStatic()` could pick for the accepted encodings is checked,
+  and the check and `serveStatic()` resolve the request path once, through
+  one `rewriteRequestPath` call.
+  The check and the read are separate file system operations, so the
+  adapter trusts the asset directory not to change between them: keep it
+  read-only to the application and free of links created at runtime.
+- A `Host` header with userinfo, a path, a query, a fragment, whitespace, or
+  a comma is not used for the request host name; the request URL's host name
+  is used instead.
+- With `trustProxy`, an empty or malformed entry at the selected hop of a
+  forwarded header, or a quoted `Forwarded` value that is never closed,
+  rejects that header instead of using an entry further left: the next
+  configured proxy header is tried, then the direct connection. Quoted
+  `Forwarded` values are parsed as quoted strings.
+
 Responses the server sends before a Hono context exists (the Node.js request
 target `400`, the Bun URL `400`, Bun's `500` error handler, and Bun's own 413
 for `bun.maxRequestBodySize`) do not go through Nest, so security hooks such

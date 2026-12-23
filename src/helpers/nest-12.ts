@@ -1,4 +1,8 @@
 import type { Context } from 'hono'
+import {
+	bufferAdapterHeader,
+	drainAdapterHeaders,
+} from '../response/context-tracking'
 
 /**
  * Nest 12 security hook: sets or removes response headers and returns the
@@ -23,24 +27,51 @@ export interface Nest12ApplicationOptions {
 }
 
 /**
+ * Writes a security hook header: buffered while the context is untouched (see
+ * `bufferAdapterHeader`), so a plain reply can still be built directly,
+ * otherwise through `ctx.header()`.
+ */
+function writeHookHeader(ctx: Context, name: string, value?: string) {
+	if (!bufferAdapterHeader(ctx, name, value)) ctx.header(name, value)
+}
+
+/**
+ * The `response` security hooks write to (see `createRequestOn` for why it is
+ * built by a function).
+ */
+function createHookResponse(ctx: Context): SecurityHookResponse {
+	return {
+		removeHeader: name => writeHookHeader(ctx, name),
+		setHeader: (name, value) => writeHookHeader(ctx, name, value),
+	}
+}
+
+/**
  * Runs Nest 12 security hooks (`app.useSecurityHeaders()`,
  * `app.enableCsrfProtection()`) for a request: headers go onto the Hono
  * context, and the first returned error is thrown to Nest's exception layer
- * through Hono's error handler. Hooks receive Nest's request view, the same
- * object Nest middleware and handlers get.
+ * through Hono's error handler, with the headers already in Hono's store so
+ * an error handler of its own sees them too. Hooks receive Nest's request
+ * view, the same object Nest middleware and handlers get.
  */
 export function runSecurityHooks(
 	ctx: Context,
 	request: Context['req'],
 	hooks: readonly SecurityRequestHook[]
 ) {
-	const response: SecurityHookResponse = {
-		removeHeader: name => ctx.header(name, undefined),
-		setHeader: (name, value) => ctx.header(name, value),
-	}
+	const response = createHookResponse(ctx)
 	for (const hook of hooks) {
-		const error = hook(request, response)
-		if (error) throw error
+		let error: Error | undefined
+		try {
+			error = hook(request, response)
+		} catch (thrown) {
+			drainAdapterHeaders(ctx)
+			throw thrown
+		}
+		if (error) {
+			drainAdapterHeaders(ctx)
+			throw error
+		}
 	}
 }
 
