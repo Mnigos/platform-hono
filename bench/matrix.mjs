@@ -15,6 +15,7 @@ import {
 	SECURITY_HEADERS,
 } from './matrix-shared.mjs'
 
+const ADAPTERS = ['hono', 'node', 'fastify', 'express']
 const FLAG_PREFIX = /^--/
 const ORIGIN = 'https://app.example.com'
 const JSON_BODY = JSON.stringify({
@@ -159,8 +160,7 @@ const formatLatency = (label, value) =>
 
 async function measure(options, durationMs) {
 	const threads = Math.max(1, Math.min(options.threads, options.connections))
-	const startedAt = performance.now()
-	const results = await runWorkers(threads, index => ({
+	const { results, startedAt } = await runWorkers(threads, index => ({
 		...options.load,
 		connections:
 			Math.floor(options.connections / threads) +
@@ -236,6 +236,9 @@ function validate(options) {
 	for (const target of options.target.split(','))
 		if (target !== 'bun' && target !== 'node')
 			throw new Error(`Unknown target ${target} (bun|node)`)
+	for (const adapter of options.adapter.split(','))
+		if (!ADAPTERS.includes(adapter))
+			throw new Error(`Unknown adapter ${adapter} (${ADAPTERS.join('|')})`)
 	for (const name of options.scenario.split(','))
 		if (!Object.hasOwn(SCENARIOS, name))
 			throw new Error(`Unknown scenario ${name}`)

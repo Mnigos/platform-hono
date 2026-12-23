@@ -92,28 +92,51 @@ export function startServer(target, adapter, scenario, port) {
 	return server
 }
 
-// Runs one load worker and resolves with its result. Rejects when the worker
-// throws or exits before posting one.
-function runWorker(workerData) {
+// Starts one load worker. `ready` resolves once it has loaded, `start()` begins
+// its load, and `result` resolves with what it reports. Both reject when the
+// worker throws or exits before reporting.
+function startWorker(workerData) {
 	const worker = new Worker(LOAD_FILE, { workerData })
 	workers.add(worker)
-	return new Promise((resolve, reject) => {
-		worker.once('message', resolve)
-		worker.once('error', reject)
-		worker.once('exit', code => {
-			workers.delete(worker)
-			reject(new Error(`Load worker exited with code ${code} before reporting`))
+	let ready
+	const result = new Promise((resolve, reject) => {
+		ready = new Promise((resolveReady, rejectReady) => {
+			const fail = error => {
+				rejectReady(error)
+				reject(error)
+			}
+			worker.on('message', message => {
+				if (message === 'ready') resolveReady()
+				else resolve(message)
+			})
+			worker.once('error', fail)
+			worker.once('exit', code => {
+				workers.delete(worker)
+				fail(new Error(`Load worker exited with code ${code} before reporting`))
+			})
 		})
 	})
+	// Callers may stop awaiting after another worker fails; this keeps the
+	// leftover rejections from being reported as unhandled.
+	ready.catch(() => undefined)
+	result.catch(() => undefined)
+	return { ready, result, start: () => worker.postMessage('start') }
 }
 
-// Runs `threads` workers together; if one fails, the others are terminated.
+// Runs `threads` workers together: waits until every one has loaded, then
+// starts them at once, so worker startup is not part of the measured time.
+// Resolves with their results and the time they were started. If one fails,
+// the others are terminated.
 export async function runWorkers(threads, dataFor) {
 	const started = Array.from({ length: threads }, (_, index) =>
-		runWorker(dataFor(index))
+		startWorker(dataFor(index))
 	)
 	try {
-		return await Promise.all(started)
+		await Promise.all(started.map(worker => worker.ready))
+		const startedAt = performance.now()
+		for (const worker of started) worker.start()
+		const results = await Promise.all(started.map(worker => worker.result))
+		return { results, startedAt }
 	} catch (error) {
 		await terminateWorkers()
 		throw error
