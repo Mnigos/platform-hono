@@ -271,13 +271,31 @@ describe('BunFastPath dispatch parity', () => {
 
 describe('BunFastPath fallback selection', () => {
 	test.each([
-		'HEAD',
 		'POST',
 		'PUT',
-		'OPTIONS',
-	])('passes %s to Hono unchanged', async method => {
+		'PATCH',
+		'DELETE',
+	])('serves a bodyless %s without Content-Type like Hono', async method => {
+		const { dispatch, hono, requestLayerSpy } = fixture({ method: 'all' })
+
+		const fast = await snapshot(
+			dispatch(new Request('http://localhost/users/42', { method }), {})
+		)
+		expect(requestLayerSpy).not.toHaveBeenCalled()
+		expect(fast).toEqual(await snapshot(hono.request('/users/42', { method })))
+	})
+
+	test.each([
+		['HEAD', undefined],
+		['OPTIONS', undefined],
+		['POST', 'application/json'],
+		['PUT', 'text/plain'],
+	])('passes %s with Content-Type %s to Hono unchanged', async (method, contentType) => {
 		const { dispatch, requestLayerSpy } = fixture({ method: 'all' })
-		const request = new Request('http://localhost/users/42', { method })
+		const request = new Request('http://localhost/users/42', {
+			headers: contentType ? { 'content-type': contentType } : undefined,
+			method,
+		})
 		const server = {}
 
 		const result = await dispatch(request, server)
@@ -285,6 +303,19 @@ describe('BunFastPath fallback selection', () => {
 		expect(requestLayerSpy).toHaveBeenCalledOnce()
 		expect(requestLayerSpy.mock.calls[0]?.[0].req.raw).toBe(request)
 		expect(requestLayerSpy.mock.calls[0]?.[0].env).toBe(server)
+	})
+
+	test('passes a POST with a body to Hono unchanged', async () => {
+		const { dispatch, requestLayerSpy } = fixture({ method: 'all' })
+		const request = new Request('http://localhost/users/42', {
+			body: 'x',
+			method: 'POST',
+		})
+		request.headers.delete('content-type')
+
+		const result = await dispatch(request, {})
+		expect(result.status).toBe(200)
+		expect(requestLayerSpy).toHaveBeenCalledOnce()
 	})
 
 	test.each([

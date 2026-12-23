@@ -9,8 +9,9 @@ import { getLightweightResponse } from './node-response'
 export type ResponseCache = [number, unknown, unknown]
 
 /**
- * Writes a cached lightweight response with a string body and no or plain
- * object headers, or returns `false`, without writing, for any other response.
+ * Writes a cached lightweight response with a string body (or none) and no,
+ * plain object, or `[name, value]` pair headers, or returns `false`, without
+ * writing, for any other response.
  */
 export type CachedResponseWriter = (
 	outgoing: ServerResponse,
@@ -18,6 +19,8 @@ export type CachedResponseWriter = (
 ) => boolean
 
 type OutgoingHeaders = Record<string, number | string | string[]>
+
+type HeaderPairs = [string, string][]
 
 interface Http1Outgoing extends ServerResponse {
 	_contentLength: number | null
@@ -27,8 +30,8 @@ interface Http1Outgoing extends ServerResponse {
 }
 
 interface ProbeResponse {
-	body: string
-	headers?: OutgoingHeaders
+	body: string | null
+	headers?: OutgoingHeaders | HeaderPairs
 	httpVersionMinor: number
 	status?: number
 }
@@ -45,6 +48,50 @@ const PROBE_RESPONSES: readonly ProbeResponse[] = [
 		body: 'zażółć',
 		headers: { 'Content-Length': 10, 'set-cookie': ['a=1', 'b=2'] },
 		httpVersionMinor: 1,
+	},
+]
+/** Bodiless replies, such as a CORS preflight. */
+const EMPTY_PROBE_RESPONSES: readonly ProbeResponse[] = [
+	{ body: null, httpVersionMinor: 1, status: 204 },
+	{ body: null, httpVersionMinor: 1, status: 200 },
+	{
+		body: null,
+		headers: { 'access-control-allow-origin': '*', vary: 'Origin' },
+		httpVersionMinor: 1,
+		status: 204,
+	},
+	{ body: null, headers: { 'x-a': '1' }, httpVersionMinor: 0, status: 200 },
+]
+/** Header pairs, used for repeated names such as several `Set-Cookie`. */
+const PAIR_PROBE_RESPONSES: readonly ProbeResponse[] = [
+	{
+		body: 'probe',
+		headers: [
+			['set-cookie', 'a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT'],
+			['x-b', '1'],
+			['set-cookie', 'b=2'],
+			['x-b', '2'],
+		],
+		httpVersionMinor: 1,
+	},
+	{
+		body: '{"ok":true}',
+		headers: [
+			['content-type', 'application/json'],
+			['set-cookie', 'a=1'],
+			['set-cookie', 'b=2'],
+		],
+		httpVersionMinor: 1,
+		status: 201,
+	},
+	{
+		body: null,
+		headers: [
+			['set-cookie', 'a=1'],
+			['set-cookie', 'b=2'],
+		],
+		httpVersionMinor: 1,
+		status: 204,
 	},
 ]
 
@@ -154,6 +201,61 @@ const writeWithContentLength: CachedResponseWriter = (
 	return true
 }
 
+/**
+ * The header object `@hono/node-server` writes for `[name, value]` pairs:
+ * names lowercased and sorted as Fetch `Headers` iterate them, repeated
+ * names joined, except `set-cookie`, which stays a list, and its default
+ * `Content-Type` for a reply with a body.
+ */
+function toOutgoingHeaders(pairs: HeaderPairs, hasBody: boolean) {
+	const headers = new Headers(pairs)
+	const outgoing: OutgoingHeaders = {}
+	for (const [name, value] of headers)
+		if (name !== 'set-cookie') outgoing[name] = value
+	const cookies = headers.getSetCookie()
+	if (cookies.length > 0) outgoing['set-cookie'] = cookies
+	if (hasBody) outgoing['content-type'] ??= DEFAULT_CONTENT_TYPE
+	return outgoing
+}
+
+/** Writes a reply without a body as `@hono/node-server` does. */
+function writeEmpty(
+	outgoing: ServerResponse,
+	status: number,
+	headers: unknown
+) {
+	if (headers === undefined) outgoing.writeHead(status)
+	else if (isPlainObject(headers)) outgoing.writeHead(status, headers)
+	else return false
+	outgoing.end()
+	return true
+}
+
+/**
+ * Extends a writer to replies without a body and to header pairs, each
+ * only when it was found to write those like the installed
+ * `@hono/node-server`.
+ */
+function extendWriter(
+	write: CachedResponseWriter,
+	writesEmpty: boolean,
+	writesPairs: boolean
+): CachedResponseWriter {
+	return (outgoing, cache) => {
+		const [status, body, headers] = cache
+		if (Array.isArray(headers)) {
+			if (!writesPairs) return false
+			const converted = toOutgoingHeaders(headers, body !== null)
+			if (body === null)
+				return writesEmpty && writeEmpty(outgoing, status, converted)
+			return write(outgoing, [status, body, converted])
+		}
+		if (body === null)
+			return writesEmpty && writeEmpty(outgoing, status, headers)
+		return write(outgoing, cache)
+	}
+}
+
 function createProbeOutgoing(httpVersionMinor: number) {
 	const outgoing = new ServerResponse({
 		headers: {},
@@ -169,6 +271,15 @@ function readOutput(outgoing: Http1Outgoing) {
 	return outgoing.outputData.map(({ data }) => String(data)).join('')
 }
 
+function copyProbeHeaders(headers: ProbeResponse['headers']) {
+	if (!headers) return
+	return (
+		Array.isArray(headers)
+			? headers.map(([name, value]) => [name, value])
+			: { ...headers }
+	) as ResponseInit['headers']
+}
+
 /**
  * Whether a writer writes the same bytes as the installed
  * `@hono/node-server` for every probe response and leaves the response's
@@ -176,36 +287,59 @@ function readOutput(outgoing: Http1Outgoing) {
  */
 function writesLikeNodeServer(
 	write: CachedResponseWriter,
-	responseCacheKey: symbol
+	responseCacheKey: symbol,
+	probes: readonly ProbeResponse[]
 ) {
 	const LightweightResponse = getLightweightResponse()
-	return PROBE_RESPONSES.every(
-		({ body, headers, httpVersionMinor, status }) => {
-			const createResponse = () =>
-				new LightweightResponse(body, {
-					headers: headers && ({ ...headers } as ResponseInit['headers']),
-					status,
-				}) as Response & Record<symbol, ResponseCache | undefined>
-			const expected = createResponse()
-			const expectedOutgoing = createProbeOutgoing(httpVersionMinor)
-			getRequestListener(() => expected, { overrideGlobalObjects: false })(
-				{ headers: { host: 'localhost' }, method: 'GET', url: '/' } as never,
-				expectedOutgoing
-			).catch(noop)
-			const cache = createResponse()[responseCacheKey]
-			const actualOutgoing = createProbeOutgoing(httpVersionMinor)
-			return (
-				cache !== undefined &&
-				write(actualOutgoing, cache) &&
-				readOutput(actualOutgoing) === readOutput(expectedOutgoing) &&
-				JSON.stringify(cache[2]) ===
-					JSON.stringify(expected[responseCacheKey]?.[2])
-			)
-		}
-	)
+	return probes.every(({ body, headers, httpVersionMinor, status }) => {
+		const createResponse = () =>
+			new LightweightResponse(body, {
+				headers: copyProbeHeaders(headers),
+				status,
+			}) as Response & Record<symbol, ResponseCache | undefined>
+		const expected = createResponse()
+		const expectedOutgoing = createProbeOutgoing(httpVersionMinor)
+		getRequestListener(() => expected, { overrideGlobalObjects: false })(
+			{ headers: { host: 'localhost' }, method: 'GET', url: '/' } as never,
+			expectedOutgoing
+		).catch(noop)
+		const cache = createResponse()[responseCacheKey]
+		const actualOutgoing = createProbeOutgoing(httpVersionMinor)
+		return (
+			cache !== undefined &&
+			write(actualOutgoing, cache) &&
+			readOutput(actualOutgoing) === readOutput(expectedOutgoing) &&
+			JSON.stringify(cache[2]) ===
+				JSON.stringify(expected[responseCacheKey]?.[2])
+		)
+	})
 }
 
 let cachedResponseWriter: CachedResponseWriter | null | undefined
+
+/**
+ * The writer for the installed `@hono/node-server`: the base writer whose
+ * output matches it on string responses, extended to bodiless replies and
+ * header pairs where those match too, each checked on its own so a mismatch
+ * there only leaves those replies to `@hono/node-server`.
+ */
+function pickResponseWriter(responseCacheKey: symbol) {
+	const write = [writeWithNodeLength, writeWithContentLength].find(writer =>
+		writesLikeNodeServer(writer, responseCacheKey, PROBE_RESPONSES)
+	)
+	if (!write) return null
+	const writesEmpty = writesLikeNodeServer(
+		extendWriter(write, true, false),
+		responseCacheKey,
+		EMPTY_PROBE_RESPONSES
+	)
+	const writesPairs = writesLikeNodeServer(
+		extendWriter(write, writesEmpty, true),
+		responseCacheKey,
+		PAIR_PROBE_RESPONSES.filter(({ body }) => writesEmpty || body !== null)
+	)
+	return extendWriter(write, writesEmpty, writesPairs)
+}
 
 /**
  * Returns the writer that matches the installed `@hono/node-server`, picked
@@ -215,10 +349,7 @@ let cachedResponseWriter: CachedResponseWriter | null | undefined
 export function getCachedResponseWriter(responseCacheKey: symbol) {
 	if (cachedResponseWriter === undefined) {
 		try {
-			cachedResponseWriter =
-				[writeWithNodeLength, writeWithContentLength].find(write =>
-					writesLikeNodeServer(write, responseCacheKey)
-				) ?? null
+			cachedResponseWriter = pickResponseWriter(responseCacheKey)
 		} catch {
 			cachedResponseWriter = null
 		}

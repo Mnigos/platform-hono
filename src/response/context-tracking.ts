@@ -5,6 +5,7 @@ import {
 	applyBufferedDefaults,
 	copyResponse,
 	mergeContextHeaders,
+	mergeVary,
 } from './vary'
 
 const CONTEXT_TRACKING = Symbol('platformHonoContextTracking')
@@ -40,6 +41,12 @@ export interface ContextTracking {
 	 */
 	adapterHeaders?: AdapterHeader[]
 	/**
+	 * `Vary` tokens the response must keep (static CORS): a `Vary` the
+	 * adapter buffers later is merged with them, and they are added back to
+	 * the final response once its headers left the buffer (`varyDrained`).
+	 */
+	requiredVary?: string
+	/**
 	 * Set when `ctx.res` was assigned `undefined`, Hono's way to replace the
 	 * response without merging the context's headers into the next one.
 	 */
@@ -48,6 +55,11 @@ export interface ContextTracking {
 	/** The response `ctx.res = undefined` cleared, until the next one is set. */
 	superseded?: Response
 	touched: boolean
+	/**
+	 * Set when headers buffered with `requiredVary` moved into Hono's store
+	 * or were dropped, where a later `ctx.header('Vary')` can replace them.
+	 */
+	varyDrained?: boolean
 }
 
 /**
@@ -100,6 +112,7 @@ function touch(ctx: Context, tracking: ContextTracking) {
 	const headers = tracking.adapterHeaders
 	if (!headers) return
 	tracking.adapterHeaders = undefined
+	if (tracking.requiredVary) tracking.varyDrained = true
 	if (ctx.finalized) return storeWithDefaults(ctx, headers)
 	for (const { append, name, value } of headers)
 		ctx.header(name, value, append ? APPEND : undefined)
@@ -176,6 +189,8 @@ function setResponse(
 		if (ctx.finalized && !tracking.responseCleared)
 			tracking.superseded = get.call(ctx)
 		tracking.responseCleared = true
+		if (tracking.adapterHeaders && tracking.requiredVary)
+			tracking.varyDrained = true
 		tracking.adapterHeaders = undefined
 		ctx[FINALIZED_RESPONSE] = undefined
 		return set.call(ctx, value)
@@ -338,12 +353,41 @@ export function bufferAdapterHeader(
 	const key = name.toLowerCase()
 	let headers = tracking.adapterHeaders
 	if (headers && !append) removeBufferedHeader(headers, key)
-	if (value !== undefined) {
+	// A replaced `Vary` keeps the tokens static CORS requires.
+	const stored =
+		key === 'vary' && !append && tracking.requiredVary
+			? mergeVary(tracking.requiredVary, value)
+			: value
+	if (stored !== undefined) {
 		headers ??= []
-		headers.push(new AdapterHeader(key, value, append))
+		headers.push(new AdapterHeader(key, stored, append))
 	}
 	tracking.adapterHeaders = headers?.length ? headers : undefined
 	return true
+}
+
+/**
+ * Writes a header for the adapter: buffered while the context is untouched,
+ * otherwise through `ctx.header()`.
+ */
+export function writeAdapterHeader(
+	ctx: Context,
+	name: string,
+	value: string | undefined
+) {
+	if (!bufferAdapterHeader(ctx, name, value)) ctx.header(name, value)
+}
+
+/**
+ * Adds `Vary` tokens the response has to keep whatever sets `Vary` later
+ * (see `ContextTracking.requiredVary`).
+ */
+export function requireVary(ctx: Context, value: string) {
+	const tracking = (ctx as TrackedContext)[CONTEXT_TRACKING]
+	if (tracking) tracking.requiredVary = mergeVary(tracking.requiredVary, value)
+	if (bufferAdapterHeader(ctx, 'vary', value, true)) return
+	if (tracking) tracking.varyDrained = true
+	ctx.header('Vary', mergeVary(ctx.res.headers.get('vary'), value))
 }
 
 /**

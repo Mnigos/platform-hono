@@ -123,11 +123,17 @@ describe.each([
 		}
 		expect(enumerableKeys(fast.req)).toEqual(enumerableKeys(fallback.req))
 		expect(enumerableKeys(fast)).toEqual(enumerableKeys(fallback))
+		// `on` and `getHeaders()` are inherited too, so no closure is created
+		// for a request that never reads them.
 		expect(Object.keys(fast.req)).toEqual(
-			Object.keys(fallback.req).filter(key => !requestKeys.includes(key))
+			Object.keys(fallback.req).filter(
+				key => !(requestKeys.includes(key) || key === 'on')
+			)
 		)
 		expect(Object.keys(fast)).toEqual(
-			Object.keys(fallback).filter(key => key !== 'raw')
+			Object.keys(fallback).filter(
+				key => !(key === 'raw' || key === 'getHeaders')
+			)
 		)
 		expect({ ...fast.req }).not.toHaveProperty('headers')
 		expect(JSON.parse(JSON.stringify(fast.req))).not.toHaveProperty('headers')

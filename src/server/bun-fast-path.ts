@@ -20,25 +20,27 @@ class BunExchange extends FastExchange {
 }
 
 /**
- * Serves plain Nest `GET` routes on Bun without `hono.fetch()`: Hono's
- * router, an adapter-owned `Context` (see `getAdapterContextClass`), and the
- * adapter's request state, with the route run by `FastExchange` with
- * `hono.fetch()`'s semantics minus its promise plumbing. The body layer is
- * skipped: Bun never exposes a `GET` body, and `GET` requests are not parsed.
- * Requests it does not cover go to `hono.fetch()` unchanged.
+ * Serves plain Nest routes on Bun without `hono.fetch()`, for requests
+ * without a body (see `FastRoutes.servesMethod`): Hono's router, an
+ * adapter-owned `Context` (see `getAdapterContextClass`), and the adapter's
+ * request state, with the route run by `FastExchange` with `hono.fetch()`'s
+ * semantics minus its promise plumbing. The body layer is skipped: it only
+ * passes such requests on. Requests it does not cover go to `hono.fetch()`
+ * unchanged.
  */
 export class BunFastPath {
 	private readonly AdapterContext: ContextClass
 	private readonly fastRoutes: FastRoutes
 	private readonly hono: Hono
-	private readonly prepare: (ctx: Context) => void
+	private readonly prepare: (ctx: Context) => Response | undefined
 
 	constructor(options: FastPathOptions, AdapterContext: ContextClass) {
-		const { adapterOptions, hono, securityHooks } = options
+		const { adapterOptions, controls, hono, securityHooks } = options
 		this.AdapterContext = AdapterContext
 		this.fastRoutes = new FastRoutes(options)
 		this.hono = hono
-		this.prepare = ctx => prepareRequest(ctx, adapterOptions, securityHooks)
+		this.prepare = ctx =>
+			prepareRequest(ctx, adapterOptions, securityHooks, controls)
 	}
 
 	/**
@@ -53,16 +55,19 @@ export class BunFastPath {
 
 	private serve(request: Request, server: unknown, fetch: Hono['fetch']) {
 		const fastRoutes = this.fastRoutes
+		const { method } = request
 		if (
-			request.method !== 'GET' ||
 			request.body !== null ||
-			!fastRoutes.isEnabled()
+			!fastRoutes.servesMethod(
+				method,
+				method !== 'GET' && request.headers.has('content-type')
+			)
 		)
 			return fetch(request, server)
 		const path = fastRoutes.getPath(request)
-		const matchResult = fastRoutes.match(path)
-		const route = matchResult && fastRoutes.getRoute(matchResult)
-		if (!route) return fetch(request, server)
+		const matchResult = fastRoutes.match(method, path)
+		const route = matchResult && fastRoutes.getRoute(method, matchResult)
+		if (route === undefined) return fetch(request, server)
 		const notFoundHandler = fastRoutes.notFoundHandler as NotFoundHandler
 		const exchange = new BunExchange(
 			new this.AdapterContext(

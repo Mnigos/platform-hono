@@ -51,15 +51,28 @@ export abstract class FastExchange {
 	protected abstract respond(result: unknown): void
 
 	/**
-	 * Runs the request layer's work (`prepare`), then the route.
+	 * Runs the request layer's work (`prepare`), then the route. A response
+	 * `prepare` returns (the shutdown `503`, a CORS preflight answer) ends the
+	 * request in the request layer, as on the Hono path. `route` is `null`
+	 * for a request only the request layer answers (a CORS preflight); if it
+	 * does not, the request reaches the not-found handler, as through the
+	 * body layer's `next()`.
 	 */
-	dispatch(prepare: (ctx: Context) => void, route: RouteHandlerOptions) {
+	dispatch(
+		prepare: (ctx: Context) => Response | undefined,
+		route: RouteHandlerOptions | null
+	) {
 		const { ctx } = this
 		ctx.req.routeIndex = REQUEST_LAYER
+		let response: Response | undefined
 		try {
-			prepare(ctx)
+			response = prepare(ctx)
 		} catch (error) {
 			this.fail(REQUEST_LAYER, error)
+			return
+		}
+		if (response || !route) {
+			this.settle(REQUEST_LAYER, response ?? this.createNext()(), false)
 			return
 		}
 		ctx.req.routeIndex = ROUTE_LAYER

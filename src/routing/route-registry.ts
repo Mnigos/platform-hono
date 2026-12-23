@@ -49,6 +49,16 @@ export type HonoRouteMethod =
 	| 'unlock'
 	| 'use'
 
+/**
+ * Whether a route path has Hono params (`:name`) or a wildcard, whose values
+ * `ctx.req.param()` has to read.
+ */
+function hasRouteParams(honoPaths: Iterable<string>) {
+	for (const path of honoPaths)
+		if (path.includes(':') || path.includes('*')) return true
+	return false
+}
+
 function getRouteAndHandler(
 	pathOrHandler: string | RouteHandler,
 	handler?: RouteHandler
@@ -66,7 +76,8 @@ function getRouteAndHandler(
  */
 export class RouteRegistry {
 	private readonly headRouteHandlers = new Map<string, MiddlewareHandler[]>()
-	private readonly getRoutes = new WeakMap<Function, RouteHandlerOptions>()
+	/** The Nest routes the fast paths can run, by registered Hono handler. */
+	private readonly routeHandlers = new WeakMap<Function, RouteHandlerOptions>()
 	private readonly triedHeadRoutes = new WeakMap<Context, Set<string>>()
 	private readonly adapterOptions: HonoAdapterOptions
 	private readonly bodyLayer?: BodyLayer
@@ -88,9 +99,11 @@ export class RouteRegistry {
 		handler?: RouteHandler
 	) {
 		const [routePath, routeHandler] = getRouteAndHandler(pathOrHandler, handler)
+		const honoPaths = new Set(normalizeHonoPaths(routePath))
 		const routeOptions: RouteHandlerOptions = {
 			adapterOptions: this.adapterOptions,
 			bodyLayer: this.bodyLayer,
+			hasParams: hasRouteParams(honoPaths),
 			optionalParameterSuffixes: getOptionalParameterSuffixes(routePath),
 			routeHandler: routeHandler as RequestHandler,
 			waitForNext: method === 'use',
@@ -109,9 +122,9 @@ export class RouteRegistry {
 			return wrappedHandler(ctx, next)
 		}
 
-		for (const honoPath of new Set(normalizeHonoPaths(routePath))) {
+		for (const honoPath of honoPaths) {
 			if (method === 'all') {
-				this.getRoutes.set(wrappedHandler, routeOptions)
+				this.routeHandlers.set(wrappedHandler, routeOptions)
 				this.hono.all(honoPath, wrappedHandler)
 				continue
 			}
@@ -142,18 +155,19 @@ export class RouteRegistry {
 								: wrappedHandler(ctx, next)
 						}
 					: wrappedHandler
-			if (method === 'get') this.getRoutes.set(handlerForMethod, routeOptions)
+			this.routeHandlers.set(handlerForMethod, routeOptions)
 			this.hono.on(method.toUpperCase(), honoPath, handlerForMethod)
 		}
 	}
 
 	/**
-	 * The Nest route a registered Hono handler runs for a `GET` request, when
-	 * the handler is a Nest `GET` or `ALL` route.
+	 * The Nest route a registered Hono handler runs, when the handler is a
+	 * Nest route of a method or `ALL` (not middleware or `@Head()` routes).
+	 * For a `GET` route it is the route as a `GET` request runs it.
 	 */
-	getRouteForGet(handler: unknown) {
+	getRoute(handler: unknown) {
 		return typeof handler === 'function'
-			? this.getRoutes.get(handler)
+			? this.routeHandlers.get(handler)
 			: undefined
 	}
 
@@ -166,6 +180,8 @@ export class RouteRegistry {
 			requestMethod === RequestMethod.ALL || (requestMethod as number) === -1
 		const method = RequestMethod[requestMethod]
 		const optionalParameterSuffixes = getOptionalParameterSuffixes(path)
+		const honoPaths = new Set(normalizeHonoPaths(path))
+		const hasParams = hasRouteParams(honoPaths)
 		if (!(method || isAllMethods))
 			throw new Error(`Unsupported request method: ${requestMethod}`)
 
@@ -176,12 +192,12 @@ export class RouteRegistry {
 			const state = getRequestState(ctx, this.adapterOptions)
 			syncRawRequest(state)
 			await this.bodyLayer?.prepare(ctx, state, false)
-			setRouteParams(state, optionalParameterSuffixes)
+			setRouteParams(state, optionalParameterSuffixes, false, hasParams)
 			const response = await invokeHandler(callback, ctx, next, true)
 			if (response instanceof Response) return response
 		}
 
-		for (const honoPath of new Set(normalizeHonoPaths(path))) {
+		for (const honoPath of honoPaths) {
 			if (isAllMethods) {
 				this.hono.all(honoPath, middleware)
 				continue
