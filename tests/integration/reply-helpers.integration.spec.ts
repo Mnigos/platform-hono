@@ -6,6 +6,8 @@ import type { CustomOrigin } from '@nestjs/common/interfaces/external/cors-optio
 import { HonoAdapter } from '../../src'
 import { startApp } from './fixtures/minimal-nest-app'
 
+const isBunRuntime = 'Bun' in globalThis
+
 function requestPath(baseUrl: string, path: string) {
 	return new Promise<{ body: string; status: number | undefined }>(
 		(resolve, reject) => {
@@ -231,17 +233,17 @@ describe('static assets and CORS over HTTP', () => {
 			await expect(head.text()).resolves.toBe('')
 
 			// node:http preserves the raw path; fetch would normalize ../ before
-			// sending. @hono/node-server 2.1 rejects an encoded dot segment with 400
-			// on Node.js; 2.0 lets the adapter answer it with 404.
-			for (const [path, statuses] of [
-				['/assets//asset.txt', [404]],
-				['/assets/../secret.txt', [404]],
-				['/assets/%2e%2e/secret.txt', [400, 404]],
-				['/assets/..%2fsecret.txt', [404]],
-				['/assets-sibling/asset.txt', [404]],
+			// sending. On Node.js the server rejects dot segments with 400; Bun.serve
+			// normalizes them before the adapter sees the request.
+			for (const [path, status] of [
+				['/assets//asset.txt', 404],
+				['/assets/../secret.txt', isBunRuntime ? 404 : 400],
+				['/assets/%2e%2e/secret.txt', isBunRuntime ? 404 : 400],
+				['/assets/..%2fsecret.txt', 404],
+				['/assets-sibling/asset.txt', 404],
 			] as const) {
 				const rejected = await requestPath(app.baseUrl, path)
-				expect(statuses, path).toContain(rejected.status)
+				expect(rejected.status, path).toBe(status)
 				expect(rejected.body, path).not.toContain('private asset')
 			}
 		} finally {

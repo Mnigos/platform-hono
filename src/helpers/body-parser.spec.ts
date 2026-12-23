@@ -1,11 +1,10 @@
+import { EventEmitter } from 'node:events'
+import { Readable } from 'node:stream'
 import { BadRequestException, PayloadTooLargeException } from '@nestjs/common'
 import type { Context } from 'hono'
 import type { HonoAdapterOptions, RequestSizeLimit } from '../options'
-import {
-	createBodyLimit,
-	enforceRequestBodyLimit,
-	parseRequestBody,
-} from './body-parser'
+import { enforceRequestBodyLimit, parseBodyLimit } from './body-limit'
+import { parseRequestBody } from './body-parser'
 
 interface FakeRequest extends Record<string, unknown> {
 	body?: unknown
@@ -242,10 +241,60 @@ describe('body parser helpers', () => {
 		await expect(promise).rejects.toMatchObject({ message: 'Too much' })
 	})
 
-	test('destroys bodyless Node requests with oversized content lengths', async () => {
+	test('destroys a bodyless Node request with an oversized length only after the response is sent', async () => {
+		const destroy = vi.fn()
+		const pause = vi.fn()
+		const outgoing = Object.assign(new EventEmitter(), {
+			destroyed: false,
+			writableFinished: false,
+		})
+		const ctx = createContext({
+			environment: { incoming: { destroy, pause }, outgoing },
+			headers: { 'content-length': '1000000000' },
+		})
+
+		await expect(
+			enforceRequestBodyLimit(ctx, { bodyLimit: 3 })
+		).rejects.toBeInstanceOf(PayloadTooLargeException)
+		expect(pause).toHaveBeenCalledOnce()
+		expect(destroy).not.toHaveBeenCalled()
+
+		outgoing.emit('finish')
+		expect(destroy).toHaveBeenCalled()
+	})
+
+	test.each([
+		'finish',
+		'close',
+	])('pauses a streamed Node body over the limit and destroys it on outgoing %s', async event => {
+		const incoming = Object.assign(new Readable({ read: () => undefined }), {
+			headers: { 'transfer-encoding': 'chunked' },
+			httpVersionMajor: 1,
+		})
+		const pause = vi.spyOn(incoming, 'pause')
+		const destroy = vi.spyOn(incoming, 'destroy')
+		const outgoing = Object.assign(new EventEmitter(), {
+			destroyed: false,
+			writableFinished: false,
+		})
+		const ctx = createContext({ environment: { incoming, outgoing } })
+		incoming.push('xxxx')
+
+		await expect(
+			enforceRequestBodyLimit(ctx, { bodyLimit: 3 })
+		).rejects.toBeInstanceOf(PayloadTooLargeException)
+		expect(pause).toHaveBeenCalled()
+		expect(destroy).not.toHaveBeenCalled()
+		expect(incoming.destroyed).toBe(false)
+
+		outgoing.emit(event)
+		expect(destroy).toHaveBeenCalledOnce()
+	})
+
+	test('destroys a bodyless Node request at once without a pending response', async () => {
 		const destroy = vi.fn()
 		const ctx = createContext({
-			environment: { incoming: { destroy } },
+			environment: { incoming: { destroy, pause: vi.fn() } },
 			headers: { 'content-length': '1000000000' },
 		})
 
@@ -253,6 +302,29 @@ describe('body parser helpers', () => {
 			enforceRequestBodyLimit(ctx, { bodyLimit: 3 })
 		).rejects.toBeInstanceOf(PayloadTooLargeException)
 		expect(destroy).toHaveBeenCalledOnce()
+	})
+
+	test.each([
+		{ bodyLimit: false } as const,
+		{},
+	])('rejects a declared length above Number.MAX_SAFE_INTEGER with %o', async options => {
+		const ctx = createContext({
+			bodyText: 'x',
+			headers: { 'content-length': '9007199254740993' },
+		})
+
+		await expect(enforceRequestBodyLimit(ctx, options)).rejects.toBeInstanceOf(
+			PayloadTooLargeException
+		)
+	})
+
+	test('keeps unlimited bodies unchecked when their length is safe', () => {
+		const ctx = createContext({
+			bodyText: 'x',
+			headers: { 'content-length': '1' },
+		})
+
+		expect(enforceRequestBodyLimit(ctx, { bodyLimit: false })).toBeUndefined()
 	})
 
 	test('ignores invalid content length values before body limit enforcement', async () => {
@@ -322,8 +394,7 @@ describe('body parser helpers', () => {
 		expect(req.body).toBe('hello')
 	})
 
-	test('creates Nest-compatible body limit middleware', async () => {
-		const middleware = createBodyLimit(3)
+	test('caps the body limit by a lower parser limit', async () => {
 		const ctx = createContext({
 			bodyText: 'hello',
 			headers: {
@@ -332,21 +403,131 @@ describe('body parser helpers', () => {
 			},
 		})
 
-		await expect(middleware(ctx, async () => undefined)).rejects.toBeInstanceOf(
-			PayloadTooLargeException
-		)
+		await expect(
+			enforceRequestBodyLimit(ctx, {}, undefined, 'text/plain', 3)
+		).rejects.toBeInstanceOf(PayloadTooLargeException)
 	})
 
-	test('uses unknown size in body limit errors without content length', async () => {
-		const middleware = createBodyLimit(3)
+	test('uses unknown size in parser limit errors without content length', async () => {
 		const ctx = createContext({
 			bodyText: 'hello',
 			headers: { 'content-type': 'text/plain' },
 		})
 
-		await expect(middleware(ctx, async () => undefined)).rejects.toMatchObject({
+		await expect(
+			enforceRequestBodyLimit(ctx, {}, undefined, 'text/plain', 3)
+		).rejects.toMatchObject({
 			message:
 				'Body size exceeded: 3 bytes. Size: unknown bytes. Method: POST. Path: /parse',
 		})
+	})
+
+	test('never raises the body limit with a higher parser limit', async () => {
+		const ctx = createContext({
+			bodyText: 'hello',
+			headers: { 'content-type': 'text/plain' },
+		})
+
+		await expect(
+			enforceRequestBodyLimit(
+				ctx,
+				{ bodyLimit: 3 },
+				undefined,
+				'text/plain',
+				100
+			)
+		).rejects.toMatchObject({ message: 'Payload too large' })
+	})
+
+	test('keeps the route limit message when a parser limit ties it', async () => {
+		const ctx = createContext({
+			bodyText: 'hello',
+			headers: { 'content-type': 'text/plain' },
+		})
+
+		await expect(
+			enforceRequestBodyLimit(
+				ctx,
+				{},
+				{ errorMessage: 'Route too large', maxBytes: 3, path: '/parse' },
+				'text/plain',
+				3
+			)
+		).rejects.toMatchObject({ message: 'Route too large' })
+	})
+
+	test('applies a parser limit when the global body limit is disabled', async () => {
+		const ctx = createContext({
+			bodyText: 'hello',
+			headers: { 'content-type': 'text/plain' },
+		})
+
+		await expect(
+			enforceRequestBodyLimit(
+				ctx,
+				{ bodyLimit: false },
+				undefined,
+				'text/plain',
+				3
+			)
+		).rejects.toBeInstanceOf(PayloadTooLargeException)
+	})
+
+	test.each([
+		'10abc',
+		'-1',
+		'10, 999999',
+		' 10',
+		'1e3',
+	])('counts the body instead of trusting Content-Length %j', async contentLength => {
+		const ctx = createContext({
+			bodyText: 'x'.repeat(20),
+			headers: {
+				'content-length': contentLength,
+				'content-type': 'text/plain',
+			},
+		})
+
+		await expect(
+			enforceRequestBodyLimit(ctx, { bodyLimit: 15 })
+		).rejects.toBeInstanceOf(PayloadTooLargeException)
+	})
+
+	test('rejects a declared Content-Length above Number.MAX_SAFE_INTEGER', async () => {
+		const ctx = createContext({
+			bodyText: 'x',
+			headers: {
+				'content-length': '9007199254740993',
+				'content-type': 'text/plain',
+			},
+		})
+
+		await expect(
+			enforceRequestBodyLimit(ctx, { bodyLimit: Number.MAX_SAFE_INTEGER })
+		).rejects.toBeInstanceOf(PayloadTooLargeException)
+	})
+
+	test.each([
+		-1,
+		Number.NaN,
+		Number.POSITIVE_INFINITY,
+	])('rejects the invalid numeric body parser limit %s', limit => {
+		expect(() => parseBodyLimit(limit)).toThrow(
+			`Invalid body parser limit: ${limit}`
+		)
+	})
+
+	test.each([
+		`1${'0'.repeat(400)}pb`,
+		`${'9'.repeat(400)}`,
+	])('rejects the string body parser limit %s that overflows to Infinity', limit => {
+		expect(() => parseBodyLimit(limit)).toThrow(
+			`Invalid body parser limit: ${limit}`
+		)
+	})
+
+	test('accepts zero and fractional numeric body parser limits', () => {
+		expect(parseBodyLimit(0)).toBe(0)
+		expect(parseBodyLimit(1.5)).toBe(1.5)
 	})
 })

@@ -1,4 +1,4 @@
-import type { Context, MiddlewareHandler } from 'hono'
+import type { Context } from 'hono'
 
 /**
  * Nest 12 security hook: sets or removes response headers and returns the
@@ -45,21 +45,15 @@ export function runSecurityHooks(
 }
 
 /**
- * Answers new requests with 503 and `Connection: close` once the application
- * is shutting down, for Nest 12's `return503OnClosing` option.
+ * The response to a request that arrives once the application is shutting
+ * down, for Nest 12's `return503OnClosing` option: `503` with
+ * `Connection: close`.
  */
-export function createShutdownMiddleware(
-	isShuttingDown: () => boolean
-): MiddlewareHandler {
-	return (_ctx, next) => {
-		if (!isShuttingDown()) return next()
-		return Promise.resolve(
-			new Response('Service Unavailable', {
-				headers: { connection: 'close' },
-				status: 503,
-			})
-		)
-	}
+export function createShutdownResponse() {
+	return new Response('Service Unavailable', {
+		headers: { connection: 'close' },
+		status: 503,
+	})
 }
 
 interface Nest12Members {

@@ -1,55 +1,207 @@
+import { BadRequestException } from '@nestjs/common'
 import type { Context, MiddlewareHandler } from 'hono'
-import { enforceRequestBodyLimit } from '../helpers/body-parser'
+import { enforceRequestBodyLimit } from '../helpers/body-limit'
+import { parseRequestBody } from '../helpers/body-parser'
+import { createShutdownResponse } from '../helpers/nest-12'
 import { getRequestSizeLimit } from '../helpers/path-matching'
+import { getNestHonoRequest } from '../helpers/request'
 import type { HonoAdapterOptions } from '../options'
-import { mayHaveRequestBody } from './request-headers'
-import { getRequestState } from './request-state'
-import { syncRawRequest } from './request-state-core'
+import type { ParserMatch, ParserRegistry } from './parser-registry'
+import {
+	getContentType,
+	hasDuplicateContentType,
+	mayHaveRequestBody,
+} from './request-headers'
+import { getRequestState, shouldSkipBodyParser } from './request-state'
+import {
+	getCurrentRequest,
+	hasUncheckedRawRequest,
+	type RequestState,
+	syncRawRequest,
+} from './request-state-core'
 
-type Next = () => Promise<void>
-
-interface BodyLimitMiddlewareOptions {
+interface BodyLayerOptions {
 	adapterOptions: HonoAdapterOptions
-	parse?: MiddlewareHandler
+	parsers?: ParserRegistry
 }
+
+const NO_PARSER: ParserMatch = {}
 
 const bodyLimitLayers = new WeakSet<Function>()
 
 /**
- * Whether a Hono handler is a body layer from `createBodyLimitMiddleware()`.
- * For a request without body headers it only passes on to `next()`.
+ * Whether a Hono handler is one of the adapter's body layers
+ * (`BodyLayer.handler`, or the layer `createParseLayer()` returns). For a
+ * `GET` request without a body they only pass on to `next()`, except during
+ * a `return503OnClosing` shutdown, when the fast paths are off.
  */
 export function isBodyLimitLayer(handler: unknown) {
 	return typeof handler === 'function' && bodyLimitLayers.has(handler)
 }
 
 /**
- * Creates the first adapter middleware: it sets up request state, enforces the
- * body limits, and then runs the default body parsers in the same Hono layer,
- * so requests pass one middleware instead of two before routing.
+ * The adapter's second Hono layer, registered when the adapter is created so
+ * every later middleware, route, and mounted Hono app runs behind it. During
+ * a `return503OnClosing` shutdown it answers `503` before anything else. It
+ * rejects a duplicated `Content-Type`, enforces the body limits, and runs the
+ * body parser registered for the request's `Content-Type`, if any. Route
+ * layers call `prepare()` when middleware replaced `ctx.req.raw` since.
  */
-export function createBodyLimitMiddleware({
-	adapterOptions,
-	parse,
-}: BodyLimitMiddlewareOptions): MiddlewareHandler {
-	const proceed: MiddlewareHandler =
-		parse ?? ((_ctx: Context, next: Next) => next())
+export class BodyLayer {
+	readonly handler: MiddlewareHandler
+	/**
+	 * Set for `return503OnClosing`: while it returns `true`, this layer
+	 * answers `503` with `Connection: close` without reading the body.
+	 */
+	isShuttingDown?: () => boolean
+	private readonly adapterOptions: HonoAdapterOptions
+	/**
+	 * Whether the default parsers run in a later layer (`createParseLayer()`),
+	 * so this one only runs the parsers registered before it was created.
+	 */
+	private defersLateParsers = false
+	private readonly parsers?: ParserRegistry
 
-	const layer: MiddlewareHandler = (ctx, next) => {
-		const state = getRequestState(ctx, adapterOptions)
-		syncRawRequest(state)
-		if (!mayHaveRequestBody(state)) return proceed(ctx, next)
-		const pendingLimit = enforceRequestBodyLimit(
-			ctx,
-			adapterOptions,
-			getRequestSizeLimit(state.pathname, adapterOptions.requestSizeLimits)
-		)
-		if (!pendingLimit) return proceed(ctx, next)
-		return pendingLimit.then(() => {
+	constructor({ adapterOptions, parsers }: BodyLayerOptions) {
+		this.adapterOptions = adapterOptions
+		this.parsers = parsers
+		const handler: MiddlewareHandler = (ctx, next) => {
+			if (this.isShuttingDown?.())
+				return Promise.resolve(createShutdownResponse())
+			const state = getRequestState(ctx, adapterOptions)
 			syncRawRequest(state)
-			return proceed(ctx, next)
+			const pending = this.process(ctx, state, this.defersLateParsers)
+			return pending ? pending.then(() => next()) : next()
+		}
+		bodyLimitLayers.add(handler)
+		this.handler = handler
+	}
+
+	/**
+	 * Moves the default parsers, and every parser registered from now on,
+	 * into a second layer the caller registers next. This layer keeps the
+	 * body limits and the parsers registered so far, and middleware between
+	 * the two (registered before `initHttpServer()`) can still rewrite a
+	 * request before the default parsers read it.
+	 */
+	createParseLayer() {
+		this.defersLateParsers = true
+		this.parsers?.markEarly()
+		const handler: MiddlewareHandler = (ctx, next) => {
+			const state = getRequestState(ctx, this.adapterOptions)
+			syncRawRequest(state)
+			state.deferredParseReached = true
+			const pending = this.prepare(ctx, state, true)
+			return pending ? pending.then(() => next()) : next()
+		}
+		bodyLimitLayers.add(handler)
+		return handler
+	}
+
+	/**
+	 * Run by route and middleware layers before their handler. For a
+	 * `ctx.req.raw` that middleware installed after the body layer ran, it
+	 * enforces the body limits again and parses the body when no parsed body
+	 * is left. With `parseDeferred`, it also runs the parsers the body layer
+	 * left to `createParseLayer()`, for a route registered ahead of that
+	 * layer. Without it (middleware), a request that has not reached that
+	 * layer yet keeps those parsers deferred: only the early ones run, so
+	 * later middleware can still rewrite it. Returns `undefined` when nothing
+	 * has to be awaited.
+	 */
+	prepare(ctx: Context, state: RequestState, parseDeferred: boolean) {
+		if (hasUncheckedRawRequest(state))
+			return this.process(
+				ctx,
+				state,
+				this.defersLateParsers && !parseDeferred && !state.deferredParseReached
+			)
+		if (parseDeferred && this.defersLateParsers)
+			return this.parseMatching(ctx, state)
+	}
+
+	private process(ctx: Context, state: RequestState, earlyParsersOnly = false) {
+		const hasBody = mayHaveRequestBody(state)
+		if (!hasBody && state.method === 'GET') {
+			state.limitCheckedRaw = ctx.req.raw
+			return
+		}
+		const contentType = getContentType(state)
+		const match =
+			this.parsers?.match(ctx, contentType, earlyParsersOnly) ?? NO_PARSER
+		// A request without a body has no Content-Type to misread, unless a
+		// parser still runs for it (a `HEAD` request with a JSON type).
+		if (
+			contentType !== undefined &&
+			(hasBody || match.parser !== undefined) &&
+			hasDuplicateContentType(state, contentType)
+		)
+			throw new BadRequestException('Duplicate Content-Type header')
+		if (hasBody) {
+			const { adapterOptions } = this
+			const pendingLimit = enforceRequestBodyLimit(
+				ctx,
+				adapterOptions,
+				getRequestSizeLimit(state.pathname, adapterOptions.requestSizeLimits),
+				contentType,
+				match.limit
+			)
+			if (pendingLimit)
+				return pendingLimit.then(() => {
+					syncRawRequest(state)
+					state.limitCheckedRaw = ctx.req.raw
+					return this.parse(ctx, state, match, contentType)
+				})
+		}
+		state.limitCheckedRaw = ctx.req.raw
+		return this.parse(ctx, state, match, contentType)
+	}
+
+	/**
+	 * The parse step of `createParseLayer()` for a request whose limits the
+	 * body layer already enforced: every registered parser, defaults
+	 * included. The `Content-Type` is read again, as middleware may have
+	 * rewritten it in place since, and checked for duplicates when a parser
+	 * runs, also for a request without a body (`HEAD`).
+	 */
+	private parseMatching(ctx: Context, state: RequestState) {
+		if (state.method === 'GET' || !this.parsers?.isRegistered) return
+		const contentType =
+			getCurrentRequest(state).headers.get('content-type') ?? undefined
+		state.contentType = contentType ?? null
+		const match = this.parsers.match(ctx, contentType)
+		if (
+			contentType !== undefined &&
+			match.parser !== undefined &&
+			hasDuplicateContentType(state, contentType)
+		)
+			throw new BadRequestException('Duplicate Content-Type header')
+		return this.parse(ctx, state, match, contentType)
+	}
+
+	/**
+	 * `GET` requests are never parsed, without reading their body: neither
+	 * `Bun.serve` nor `@hono/node-server` exposes a `GET` body, and a Fetch
+	 * `Request` cannot carry one, so a parser would only read an empty body.
+	 */
+	private parse(
+		ctx: Context,
+		state: RequestState,
+		{ parser }: ParserMatch,
+		contentType: string | undefined
+	) {
+		if (!parser || state.method === 'GET' || shouldSkipBodyParser(state)) return
+		return parseRequestBody(
+			ctx,
+			parser.rawBody,
+			parser.type,
+			contentType,
+			this.adapterOptions.multipartLimits
+		).then(() => {
+			const req = getNestHonoRequest(ctx.req)
+			state.adapterBody = req.body
+			state.adapterRawBody = req.rawBody
+			syncRawRequest(state)
 		})
 	}
-	bodyLimitLayers.add(layer)
-	return layer
 }

@@ -13,6 +13,7 @@ import type { HonoAdapterOptions } from '../options'
 import { BunFastPath } from './bun-fast-path'
 import { BunHttpServer } from './bun-http-server'
 import { NodeFastPath, type NodeListener } from './node-fast-path'
+import { guardRequestTarget } from './node-request-target'
 import { resolveRuntime } from './runtime'
 
 export type HonoHttpServer = HttpServer | HttpsServer | BunHttpServer
@@ -23,22 +24,25 @@ type CreateNodeServer = (
 ) => HttpServer | HttpsServer
 
 /**
- * Lets `@hono/node-server` create the server as usual, with the fast path in
- * front of the request listener it passes.
+ * Lets `@hono/node-server` create the server as usual, with the request
+ * target guard and then the fast path (when it serves `fetch`) in front of
+ * the request listener it passes, so the guard covers both.
  */
-function withFastPath<TCreate>(
+function withRequestListener<TCreate>(
 	create: TCreate,
 	fetch: Hono['fetch'],
 	fastPath?: BunFastPath | NodeFastPath
 ) {
-	if (!(fastPath instanceof NodeFastPath && fastPath.servesFetch(fetch)))
-		return create
-	const createServerWithFastPath: CreateNodeServer = (options, listener) =>
+	const servesFetch =
+		fastPath instanceof NodeFastPath && fastPath.servesFetch(fetch)
+	const createServerWithGuard: CreateNodeServer = (options, listener) =>
 		(create as unknown as CreateNodeServer)(
 			options,
-			fastPath.wrapListener(listener)
+			guardRequestTarget(
+				servesFetch ? fastPath.wrapListener(listener) : listener
+			)
 		)
-	return createServerWithFastPath as TCreate
+	return createServerWithGuard as TCreate
 }
 
 /**
@@ -62,6 +66,7 @@ export function createServer(
 				forceCloseConnections: options.forceCloseConnections,
 				httpsOptions: options.httpsOptions,
 				idleTimeout: adapterOptions.bun?.idleTimeout,
+				maxRequestBodySize: adapterOptions.bun?.maxRequestBodySize,
 			}
 		)
 
@@ -69,13 +74,13 @@ export function createServer(
 		options.httpsOptions
 			? createAdaptorServer({
 					fetch,
-					createServer: withFastPath(createHttpsServer, fetch, fastPath),
+					createServer: withRequestListener(createHttpsServer, fetch, fastPath),
 					overrideGlobalObjects: false,
 					serverOptions: options.httpsOptions,
 				})
 			: createAdaptorServer({
 					fetch,
-					createServer: withFastPath(createHttpServer, fetch, fastPath),
+					createServer: withRequestListener(createHttpServer, fetch, fastPath),
 					overrideGlobalObjects: false,
 				})
 	) as HttpServer | HttpsServer

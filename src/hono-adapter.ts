@@ -10,7 +10,6 @@ import { AbstractHttpAdapter } from '@nestjs/core'
 import { type Context, Hono } from 'hono'
 import { createCorsMiddleware, type NestCorsOptions } from './helpers/cors'
 import {
-	createShutdownMiddleware,
 	installNest12Members,
 	type Nest12ApplicationOptions,
 	type SecurityRequestHook,
@@ -27,7 +26,7 @@ import {
 	type StaticAssetsOptions,
 } from './helpers/static-assets'
 import type { HonoAdapterOptions } from './options'
-import { createBodyLimitMiddleware } from './request/body-limit-middleware'
+import { BodyLayer } from './request/body-limit-middleware'
 import { getNestRequest } from './request/nest-request'
 import { ParserRegistry } from './request/parser-registry'
 import { createRequestLayer } from './request/request-layer'
@@ -40,6 +39,9 @@ import { createNodeFastPath, type NodeFastPath } from './server/node-fast-path'
 
 type VersionValue = Parameters<AbstractHttpAdapter['applyVersionFilter']>[1]
 
+/** The request layer and the body layer the constructor registers. */
+const ADAPTER_LAYER_COUNT = 2
+
 export class HonoAdapter extends AbstractHttpAdapter<
 	HonoHttpServer,
 	Context['req'],
@@ -51,18 +53,29 @@ export class HonoAdapter extends AbstractHttpAdapter<
 	private isShuttingDown = false
 	private readonly securityHooks: SecurityRequestHook[] = []
 	private readonly routes: RouteRegistry
+	private readonly bodyLayer: BodyLayer
 	private readonly parsers: ParserRegistry
 	private readonly fastPath?: BunFastPath | NodeFastPath
 
 	constructor(options: HonoAdapterOptions = {}) {
 		super(new Hono())
 		this.adapterOptions = options
-		this.routes = new RouteRegistry(this.hono, options)
-		this.parsers = new ParserRegistry(this.hono, options, this.logger)
+		this.parsers = new ParserRegistry(this.logger)
+		const bodyLayer = new BodyLayer({
+			adapterOptions: options,
+			parsers: this.parsers,
+		})
+		this.bodyLayer = bodyLayer
+		this.routes = new RouteRegistry(this.hono, options, bodyLayer)
 		const requestLayer = createRequestLayer(options, this.securityHooks)
+		// The body layer comes right after the request layer, before anything
+		// registered later (useBodyParser() limits, mounted Hono apps, Nest
+		// middleware), so body limits hold from the start.
 		this.hono.use(requestLayer)
+		this.hono.use(bodyLayer.handler)
 		const fastPathOptions: FastPathOptions = {
 			adapterOptions: options,
+			bodyLayer,
 			hono: this.hono,
 			requestLayer,
 			routes: this.routes,
@@ -281,18 +294,19 @@ export class HonoAdapter extends AbstractHttpAdapter<
 
 	initHttpServer(options: NestApplicationOptions) {
 		this.forceCloseConnections = options.forceCloseConnections ?? false
+		// The body layer answers 503 itself, before the body limits and before
+		// any middleware or Hono app mounted ahead of initHttpServer().
 		if ((options as Nest12ApplicationOptions).return503OnClosing)
-			this.hono.use(createShutdownMiddleware(() => this.isShuttingDown))
-
-		this.hono.use(
-			createBodyLimitMiddleware({
-				adapterOptions: this.adapterOptions,
-				parse:
-					options.bodyParser === false
-						? undefined
-						: this.createDefaultParserMiddleware(options.rawBody ?? false),
-			})
-		)
+			this.bodyLayer.isShuttingDown = () => this.isShuttingDown
+		// Middleware registered before initHttpServer() (after the request and
+		// body layers) may rewrite a request, such as its Content-Type, before
+		// the default parsers read it, so they then run in a layer after it.
+		// Without such middleware the body layer keeps parsing, which keeps the
+		// three-layer fast path.
+		if (this.hono.routes.length > ADAPTER_LAYER_COUNT)
+			this.hono.use(this.bodyLayer.createParseLayer())
+		if (options.bodyParser !== false)
+			this.registerDefaultParsers(options.rawBody ?? false)
 
 		this.httpServer = createServer(
 			this.hono,
@@ -338,12 +352,11 @@ export class HonoAdapter extends AbstractHttpAdapter<
 	}
 
 	registerParserMiddleware(_prefix?: string, rawBody?: boolean) {
-		const parse = this.createDefaultParserMiddleware(rawBody ?? false)
-		if (parse) this.hono.use(parse)
+		this.registerDefaultParsers(rawBody ?? false)
 	}
 
-	private createDefaultParserMiddleware(rawBody: boolean) {
-		return this.parsers.createDefaultParser(rawBody, type =>
+	private registerDefaultParsers(rawBody: boolean) {
+		this.parsers.registerDefaults(rawBody, type =>
 			this.useBodyParser(type, rawBody)
 		)
 	}

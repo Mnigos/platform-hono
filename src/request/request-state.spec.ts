@@ -63,7 +63,7 @@ describe('request state caching', () => {
 		const socket = Object.assign(new EventEmitter(), {
 			remoteAddress: '127.0.0.1',
 		})
-		const env = { incoming: { headers: {}, socket } }
+		const env = { incoming: { headers: {}, httpVersionMajor: 1, socket } }
 		let release: () => void = () => undefined
 		let enter: () => void = () => undefined
 		const entered = new Promise<void>(resolve => {
