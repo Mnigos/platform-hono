@@ -3,10 +3,12 @@ import type { Context } from 'hono'
 import type { MultipartLimits } from '../options'
 import {
 	getCurrentRequestHeader,
+	getExistingState,
 	replaceRawRequest,
 } from '../request/request-state-core'
 import { assertMultipartFormLimits } from './multipart-limits'
 import { getNestHonoRequest } from './request'
+import { createUnreadRequest } from './unread-request'
 
 const textDecoder = new TextDecoder()
 
@@ -43,16 +45,6 @@ export function shouldParseRequestBody(
 	if (parserType && !matchesParserType(contentType, parserType)) return false
 	if (!(isParsableContentType(contentType) || isRawParser)) return false
 	return getNestHonoRequest(ctx.req).body === undefined
-}
-
-function createUnreadRequest(rawRequest: Request, body: ArrayBuffer) {
-	const { method } = rawRequest
-	return new Request(rawRequest.url, {
-		body: method === 'GET' || method === 'HEAD' ? undefined : body,
-		headers: rawRequest.headers,
-		method,
-		signal: rawRequest.signal,
-	})
 }
 
 function isParsableContentType(contentType: string | undefined) {
@@ -125,24 +117,24 @@ async function parseSupportedRequestBody(
 		!isRawParser &&
 		(mediaType === 'multipart/form-data' ||
 			mediaType === 'application/x-www-form-urlencoded')
-	const rawRequest = ctx.req.raw
 	const isJsonBody = !isRawParser && isJsonMediaType(mediaType)
 	const isTextBody =
 		!(isRawParser || isFormBody) && mediaType?.startsWith('text/')
 
-	const bodyBuffer = await rawRequest.arrayBuffer().catch(error => {
-		if (isFormBody) throw new BadRequestException('Malformed request body')
-		throw error
-	})
-	replaceRawRequest(ctx, () => createUnreadRequest(rawRequest, bodyBuffer))
+	const bodyBytes = await readBodyBytes(ctx, isFormBody)
 	if (rawBody || isRawParser) {
-		const bodyBytes = Buffer.from(bodyBuffer)
-		if (rawBody) req.rawBody = bodyBytes
-		if (isRawParser) req.body = bodyBytes
+		// `bodyBytes` owns its whole buffer, so the view exposes nothing else.
+		const bodyBuffer = Buffer.from(
+			bodyBytes.buffer,
+			bodyBytes.byteOffset,
+			bodyBytes.byteLength
+		)
+		if (rawBody) req.rawBody = bodyBuffer
+		if (isRawParser) req.body = bodyBuffer
 	}
 
 	if (isFormBody) {
-		const formData = await new Response(bodyBuffer, {
+		const formData = await new Response(bodyBytes, {
 			headers: { 'content-type': contentType ?? '' },
 		})
 			.formData()
@@ -152,9 +144,40 @@ async function parseSupportedRequestBody(
 		if (mediaType === 'multipart/form-data')
 			assertMultipartFormLimits(formData, multipartLimits)
 		req.body = convertFormData(formData)
-	} else if (isJsonBody)
-		req.body = parseJsonBody(textDecoder.decode(bodyBuffer))
-	else if (isTextBody) req.body = textDecoder.decode(bodyBuffer)
+	} else if (isJsonBody) req.body = parseJsonBody(textDecoder.decode(bodyBytes))
+	else if (isTextBody) req.body = textDecoder.decode(bodyBytes)
+}
+
+/**
+ * The request body bytes, read once. A body the body limits already read to
+ * count it is taken from `state.bufferedBody`, with `ctx.req.raw` left as the
+ * unread copy they installed (created again if something read it or locked
+ * its body since);
+ * other bodies are read here and `ctx.req.raw` becomes an unread copy, made
+ * when something reads it.
+ */
+async function readBodyBytes(ctx: Context, isFormBody: boolean) {
+	const state = getExistingState(ctx)
+	const buffered = state?.bufferedBody
+	if (buffered) {
+		// The copy still waiting to be created is unread. One created earlier
+		// is replaced once something read it or holds a reader on it.
+		if (!state.pendingRawRequest) {
+			const current = ctx.req.raw
+			if (current.bodyUsed || current.body?.locked)
+				replaceRawRequest(ctx, () => createUnreadRequest(current, buffered))
+		}
+		return buffered
+	}
+	const rawRequest = ctx.req.raw
+	const bodyBytes = new Uint8Array(
+		await rawRequest.arrayBuffer().catch(error => {
+			if (isFormBody) throw new BadRequestException('Malformed request body')
+			throw error
+		})
+	)
+	replaceRawRequest(ctx, () => createUnreadRequest(rawRequest, bodyBytes))
+	return bodyBytes
 }
 
 function parseJsonBody(bodyText: string) {
