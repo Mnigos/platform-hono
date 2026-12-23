@@ -1,6 +1,10 @@
 import type { Readable } from 'node:stream'
 import type { StreamableFile } from '@nestjs/common'
 import type { Context } from 'hono'
+import {
+	getCurrentRequest,
+	getExistingState,
+} from '../request/request-state-core'
 
 interface SocketLike {
 	destroyed?: boolean
@@ -42,9 +46,18 @@ export function getClientSocket(ctx: Context) {
 	return (ctx.env as NodeRequestEnvironment | undefined)?.incoming?.socket
 }
 
+/**
+ * The abort signal of the request, without creating the adapter's lazy copy
+ * of a parsed body, whose signal follows this one.
+ */
+function getRequestSignal(ctx: Context) {
+	const state = getExistingState(ctx)
+	return (state ? getCurrentRequest(state) : ctx.req.raw).signal
+}
+
 function registerClientDisconnect(ctx: Context, listener: () => void) {
 	const socket = getClientSocket(ctx)
-	const signal = ctx.req.raw.signal
+	const signal = getRequestSignal(ctx)
 	if (socket?.destroyed || signal.aborted) queueMicrotask(listener)
 	else {
 		socket?.once('close', listener)
@@ -201,7 +214,7 @@ export function createStreamableFileResponse(
 		try {
 			file.errorHandler(error, {
 				get destroyed() {
-					return socket?.destroyed ?? ctx.req.raw.signal.aborted
+					return socket?.destroyed ?? getRequestSignal(ctx).aborted
 				},
 				end() {
 					readable.destroy()

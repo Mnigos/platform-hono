@@ -29,6 +29,17 @@ interface BodyLayerOptions {
 
 const NO_PARSER: ParserMatch = {}
 
+/**
+ * Records that the body limits hold for the current `ctx.req.raw`. The
+ * adapter's lazy copy of a read body records itself when it is created, so
+ * it is not created here; an earlier request stops counting as checked.
+ */
+function markLimitChecked(state: RequestState) {
+	state.limitCheckedRaw = state.pendingRawRequest
+		? undefined
+		: state.ctx.req.raw
+}
+
 const bodyLimitLayers = new WeakSet<Function>()
 
 /**
@@ -118,7 +129,7 @@ export class BodyLayer {
 	private process(ctx: Context, state: RequestState, earlyParsersOnly = false) {
 		const hasBody = mayHaveRequestBody(state)
 		if (!hasBody && state.method === 'GET') {
-			state.limitCheckedRaw = ctx.req.raw
+			markLimitChecked(state)
 			return
 		}
 		const contentType = getContentType(state)
@@ -133,7 +144,7 @@ export class BodyLayer {
 		)
 			throw new BadRequestException('Duplicate Content-Type header')
 		if (hasBody) return this.limitAndParse(ctx, state, match, contentType)
-		state.limitCheckedRaw = ctx.req.raw
+		markLimitChecked(state)
 		return this.parse(ctx, state, match, contentType)
 	}
 
@@ -155,10 +166,10 @@ export class BodyLayer {
 		if (pendingLimit)
 			return pendingLimit.then(() => {
 				syncRawRequest(state)
-				state.limitCheckedRaw = ctx.req.raw
+				markLimitChecked(state)
 				return this.parse(ctx, state, match, contentType)
 			})
-		state.limitCheckedRaw = ctx.req.raw
+		markLimitChecked(state)
 		return this.parse(ctx, state, match, contentType)
 	}
 
