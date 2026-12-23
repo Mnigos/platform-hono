@@ -3,7 +3,11 @@ import { getNestHonoRequest, type NestHonoRequest } from '../helpers/request'
 import type { HonoAdapterOptions } from '../options'
 import type { ContextTracking } from '../response/context-tracking'
 import type { SseBridge } from '../response/sse-bridge'
-import type { NodeIncoming } from './request-headers'
+import {
+	getRequestHeader,
+	type NodeIncoming,
+	readRequestHeader,
+} from './request-headers'
 import {
 	createRequestSocketBridge,
 	type RequestSocketBridge,
@@ -242,4 +246,28 @@ export function getExistingState(ctx: Context) {
 	return (
 		getNestHonoRequest(ctx.req) as NestHonoRequest & Partial<StateCarrier>
 	)[REQUEST_STATE]
+}
+
+/**
+ * Whether `ctx.req.raw` is still the request the server received. Requests
+ * replaced by middleware (or created by the adapter after parsing) were never
+ * framed by the runtime, so their bodies must be counted.
+ */
+export function isOriginalRequest(state: RequestState) {
+	return !state.pendingRawRequest && state.ctx.req.raw === state.rawRequest
+}
+
+/**
+ * Reads a header of the current request: from Node's parsed headers while the
+ * original request is in place, from the replacement request otherwise.
+ */
+export function getCurrentRequestHeader(ctx: Context, name: string) {
+	const state = getExistingState(ctx)
+	if (!state) return getRequestHeader(ctx, name)
+	if (isOriginalRequest(state))
+		return readRequestHeader(state.rawRequest, state.incoming, name)
+	const request = state.pendingRawRequest
+		? (state.currentRaw ?? state.rawRequest)
+		: ctx.req.raw
+	return request.headers.get(name) ?? undefined
 }

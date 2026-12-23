@@ -6,10 +6,8 @@ import {
 	type HonoAdapterOptions,
 	type RequestSizeLimit,
 } from '../options'
-import {
-	getCurrentRequestHeader,
-	hasTrustedFraming,
-} from '../request/request-state'
+import { hasTrustedFraming } from '../request/request-state'
+import { getCurrentRequestHeader } from '../request/request-state-core'
 import {
 	createMultipartLimitScanner,
 	type MultipartLimitScanner,

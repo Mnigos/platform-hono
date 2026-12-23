@@ -154,6 +154,33 @@ app.enableCors({
 })
 ```
 
+Responses whose allowed origin depends on the request (an origin callback, a
+per-request options delegate, or any origin other than `*`) carry
+`Vary: Origin`, also when the origin is denied. `Vary` tokens already on the
+response, such as `Accept-Encoding`, are kept.
+
+## Static Assets
+
+`app.useStaticAssets()` serves files with `@hono/node-server`'s
+`serveStatic()`. Every file is checked before it is opened: a path, directory
+index file, or precompressed sidecar (`.br`, `.zst`, `.gz`) that resolves
+outside the asset root, also through a symlink, is not served.
+
+Dotfiles follow Express `serve-static`'s `dotfiles` option. The default,
+`'ignore'`, treats them as not found; `'deny'` answers `403`; `'allow'`
+serves them. The policy covers the request path, a configured `path`, and
+the directory `index` file. Only a leading `.well-known` segment is exempt:
+`/.well-known/security.txt` is always served, while `/.well-known/.secret`
+follows `dotfiles`. With `precompressed`, every sidecar of an encoding the
+client accepts is checked, for the file types `serveStatic()` compresses.
+
+```ts
+app.useStaticAssets(join(__dirname, 'public'), {
+	dotfiles: 'deny',
+	prefix: '/assets',
+})
+```
+
 ## Body Parsing
 
 Request body parsing is enabled by default unless Nest is bootstrapped with
@@ -316,7 +343,12 @@ const adapter = new HonoAdapter({
 By default, trusted proxy mode accepts only `x-forwarded-for`. Without trusted
 proxy mode, `req.ip` comes from the direct socket connection when available.
 The rightmost forwarded address is used, which is safe for a trusted proxy that
-appends the connecting client address.
+appends the connecting client address. Each comma-separated entry is one hop,
+empty entries included, and commas or semicolons inside quoted `Forwarded`
+values do not split it. When the selected entry is empty or not an IP address,
+or a quoted `Forwarded` value is never closed, the header is skipped: the next
+configured header is tried, and `req.ip` falls back to the direct connection
+when none yields an address.
 
 To restrict the accepted headers:
 
