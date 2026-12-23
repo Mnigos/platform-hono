@@ -121,7 +121,9 @@ class StaticRoot {
 	/** Whether a file, after following symlinks, is inside the real root. */
 	async containsFile(path: string) {
 		try {
-			this.realPath ??= await realpath(this.path)
+			// The resolved root: `realpath('')` fails, while `''` means the
+			// working directory.
+			this.realPath ??= await realpath(this.resolvedPath)
 			return isInside(await realpath(path), this.realPath)
 		} catch {
 			return false
