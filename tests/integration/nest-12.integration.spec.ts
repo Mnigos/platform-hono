@@ -202,6 +202,26 @@ describe.runIf(isNest12)('Nest 12 features over HTTP', () => {
 		}
 	})
 
+	test('answers 503 during shutdown before reading or limiting a body', async () => {
+		const { adapter, app, baseUrl } = await startNest12App({ bodyLimit: 4 })
+
+		try {
+			;(adapter as unknown as Nest12Adapter).beforeClose()
+			const response = await fetch(`${baseUrl}/form`, {
+				body: JSON.stringify({ text: 'x'.repeat(100) }),
+				headers: {
+					'content-type': 'application/json',
+					'sec-fetch-site': 'same-origin',
+				},
+				method: 'POST',
+			})
+
+			expect(response.status).toBe(503)
+		} finally {
+			await app.close()
+		}
+	})
+
 	test('keeps security headers on native and streaming Response replies', async () => {
 		const { app, baseUrl } = await startNest12App()
 

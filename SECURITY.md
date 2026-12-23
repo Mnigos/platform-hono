@@ -14,5 +14,38 @@ details in public discussions.
 - Malformed request bodies are rejected instead of being silently converted to
   empty objects.
 
+- On Node.js, the server rejects a request target whose path (before `?` or
+  `#`) contains a raw `\` or a `.` or `..` segment, raw, percent-encoded
+  (`%2e%2e`), or mixed (`.%2e`), with `400 Bad Request`. Queries, names such
+  as `/.well-known/` or `/file/.json`, and `%5C` are allowed.
+- `Bun.serve` normalizes the URL before the app sees it: `/a/../b` arrives as
+  `/b` and `\` as `/`. A proxy or WAF in front of a Bun app sees the
+  original path, so have it normalize paths as well before it applies path
+  rules.
+- On Bun, a request without a valid absolute URL (a malformed `Host` such as
+  `bad host`, `[::1` or `host:99999`, or HTTP/1.0 without `Host`) is rejected
+  with `400 Bad Request`, and errors that escape the app get a plain `500`
+  without details.
+- A duplicated `Content-Type` is rejected with `400` when the request may
+  carry a body, or when a body parser still runs for it (a `HEAD` request
+  with a JSON type). Requests without a body are not checked.
+- Body limits run before any middleware, route, or mounted Hono app, and run
+  again for a request that middleware replaced before a Nest route or Nest
+  middleware runs. A Hono handler or mounted Hono app does not go through
+  Nest's route layer, so a `ctx.req.raw` that Hono middleware replaced in
+  front of it reaches it without a second check.
+- During a `return503OnClosing` shutdown the body layer answers `503` before
+  body limits and before any middleware or mounted Hono app.
+- HTTP/2 request bodies on Node.js are always counted, also for `GET` and
+  `HEAD` and when `Content-Length` is declared.
+- `bun.maxRequestBodySize` is checked by Bun against the declared
+  `Content-Length` on the supported Bun 1.3 releases. Streamed (chunked)
+  bodies rely on the adapter's `bodyLimit` and `requestSizeLimits`.
+
+Responses the server sends before a Hono context exists (the Node.js request
+target `400`, the Bun URL `400`, Bun's `500` error handler, and Bun's own 413
+for `bun.maxRequestBodySize`) do not go through Nest, so security hooks such
+as `useSecurityHeaders()` and CORS do not add their headers to them.
+
 Treat host headers, forwarded headers, redirect targets, and static asset
 options as trust-boundary inputs owned by the consuming application.

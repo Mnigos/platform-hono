@@ -1,7 +1,10 @@
 import type { Hono, MiddlewareHandler, NotFoundHandler } from 'hono'
 import type { SecurityRequestHook } from '../helpers/nest-12'
 import type { HonoAdapterOptions } from '../options'
-import { isBodyLimitLayer } from '../request/body-limit-middleware'
+import {
+	type BodyLayer,
+	isBodyLimitLayer,
+} from '../request/body-limit-middleware'
 import type { RouteRegistry } from '../routing/route-registry'
 
 type MatchedHandlers = [[Function, unknown], unknown][]
@@ -10,6 +13,8 @@ type MatchResult = ReturnType<Hono['router']['match']>
 
 export interface FastPathOptions {
 	adapterOptions: HonoAdapterOptions
+	/** Its `return503OnClosing` check turns the fast paths off. */
+	bodyLayer?: BodyLayer
 	hono: Hono
 	requestLayer: MiddlewareHandler
 	routes: RouteRegistry
@@ -23,6 +28,7 @@ export interface FastPathOptions {
  * handler, Hono's default `getPath`, and no catch-all middleware of its own.
  */
 export class FastRoutes {
+	private readonly bodyLayer?: BodyLayer
 	private catchAllMiddleware = false
 	private readonly honoFetch: Hono['fetch']
 	private readonly honoGetPath: Hono['getPath']
@@ -32,7 +38,8 @@ export class FastRoutes {
 	private routeCount = 0
 	private readonly routes: RouteRegistry
 
-	constructor({ hono, requestLayer, routes }: FastPathOptions) {
+	constructor({ bodyLayer, hono, requestLayer, routes }: FastPathOptions) {
+		this.bodyLayer = bodyLayer
 		this.honoFetch = hono.fetch
 		this.honoGetPath = hono.getPath
 		this.hono = hono
@@ -64,10 +71,13 @@ export class FastRoutes {
 	 * Whether any request can be served: the not-found handler is known,
 	 * `hono.getPath` is Hono's own, and no middleware other than the adapter's
 	 * layers runs for every request (such as CORS or Nest's `app.use()`).
+	 * With `return503OnClosing` set they stay off, since the body layer the
+	 * fast paths skip answers the shutdown `503`.
 	 */
 	isEnabled() {
 		return (
 			this.notFound !== undefined &&
+			this.bodyLayer?.isShuttingDown === undefined &&
 			this.hono.getPath === this.honoGetPath &&
 			!this.hasCatchAllMiddleware()
 		)

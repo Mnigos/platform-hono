@@ -30,6 +30,7 @@ function waitForEvent(server: BunHttpServer, event: string) {
 
 afterEach(() => {
 	vi.unstubAllGlobals()
+	vi.restoreAllMocks()
 })
 
 describe('BunHttpServer', () => {
@@ -42,10 +43,13 @@ describe('BunHttpServer', () => {
 		expect(server.address()).toBeNull()
 		expect(server.listen(4321, '127.0.0.1', listeningCallback)).toBe(server)
 		expect(serve).toHaveBeenCalledWith({
-			fetch: fetchHandler,
+			development: false,
+			error: expect.any(Function),
+			fetch: expect.any(Function),
 			hostname: '127.0.0.1',
 			idleTimeout: 255,
 			maxRequestBodySize: Number.MAX_SAFE_INTEGER,
+			reusePort: false,
 			port: 4321,
 		})
 		expect(listeningCallback).not.toHaveBeenCalled()
@@ -84,7 +88,9 @@ describe('BunHttpServer', () => {
 		server.listen('/tmp/platform-hono.sock')
 
 		expect(serve).toHaveBeenCalledWith({
-			fetch: fetchHandler,
+			development: false,
+			error: expect.any(Function),
+			fetch: expect.any(Function),
 			maxRequestBodySize: Number.MAX_SAFE_INTEGER,
 			unix: '/tmp/platform-hono.sock',
 		})
@@ -201,10 +207,13 @@ describe('BunHttpServer', () => {
 		await waitForEvent(server, 'listening')
 
 		expect(serve).toHaveBeenCalledExactlyOnceWith({
-			fetch: fetchHandler,
+			development: false,
+			error: expect.any(Function),
+			fetch: expect.any(Function),
 			hostname: '127.0.0.1',
 			idleTimeout: 255,
 			maxRequestBodySize: Number.MAX_SAFE_INTEGER,
+			reusePort: false,
 			port: 8443,
 			tls: { cert: 'cert', key: 'key' },
 		})
@@ -221,6 +230,172 @@ describe('BunHttpServer', () => {
 
 		expect(bunServer.stop).toHaveBeenCalledExactlyOnceWith(true)
 		expect(server.listening).toBe(false)
+	})
+})
+
+describe('BunHttpServer request boundary', () => {
+	function getServeOptions(
+		options?: ConstructorParameters<typeof BunHttpServer>[1]
+	) {
+		const { serve } = stubBunServe()
+		const handler = vi.fn(fetchHandler)
+		new BunHttpServer(handler, options).listen(0)
+		const [serveOptions] = serve.mock.calls[0] as unknown as [
+			{
+				error: () => Response
+				fetch: (request: Request, server: object) => Response
+				maxRequestBodySize: number
+			},
+		]
+		return { handler, serveOptions }
+	}
+
+	/** A request as `Bun.serve` passes it on: its `url` and `Host` header. */
+	function createRequest(url: string, host?: string) {
+		return {
+			headers: new Headers(host === undefined ? {} : { host }),
+			url,
+		} as Request
+	}
+
+	test.each([
+		['http://localhost/a', 'localhost'],
+		['https://example.com:3000/b', 'example.com:3000'],
+		['http://127.0.0.1:65535/c', '127.0.0.1:65535'],
+		['http://[::1]:3000/d', '[::1]:3000'],
+		['http://localhost/e', undefined],
+	])('passes the URL %s with Host %j to the handler', async (url, host) => {
+		const { handler, serveOptions } = getServeOptions()
+		const server = {}
+		const request = createRequest(url, host)
+
+		await expect(serveOptions.fetch(request, server).text()).resolves.toBe('ok')
+		expect(handler).toHaveBeenLastCalledWith(request, server)
+	})
+
+	test('checks a common Host without parsing the URL', () => {
+		const { serveOptions } = getServeOptions()
+		const canParse = vi.spyOn(URL, 'canParse')
+
+		serveOptions.fetch(
+			createRequest('http://example.com:3000/a', 'example.com:3000'),
+			{}
+		)
+
+		expect(canParse).not.toHaveBeenCalled()
+	})
+
+	test.each([
+		['http://[::1/p', 'example.com'],
+		['http://host:99999/p', 'localhost:3000'],
+		['http://[zz]/p', '127.0.0.1'],
+	])('checks the authority of %j, not a common Host %j', (url, host) => {
+		const { handler, serveOptions } = getServeOptions()
+
+		const response = serveOptions.fetch(createRequest(url, host), {})
+
+		expect(response.status).toBe(400)
+		expect(handler).not.toHaveBeenCalled()
+	})
+
+	test.each([
+		'http://999.999.999.999/p',
+		'http://1.2.3.256/p',
+		'http://1.2.3.4.5/p',
+	])('answers 400 for the invalid numeric host of %j', url => {
+		const { handler, serveOptions } = getServeOptions()
+		const host = url.slice(7, url.indexOf('/', 7))
+
+		const response = serveOptions.fetch(createRequest(url, host), {})
+
+		expect(response.status).toBe(400)
+		expect(handler).not.toHaveBeenCalled()
+	})
+
+	test.each([
+		'http://10.0.0.1:65535/p',
+		'http://api.example.com/p',
+		'http://localhost?x=1',
+	])('serves the common authority of %j without parsing the URL', url => {
+		const { handler, serveOptions } = getServeOptions()
+		const canParse = vi.spyOn(URL, 'canParse')
+
+		serveOptions.fetch(createRequest(url), {})
+
+		expect(canParse).not.toHaveBeenCalled()
+		expect(handler).toHaveBeenCalledOnce()
+	})
+
+	test.each([
+		'http://1.2.3.4./p',
+		'http://example.com./p',
+		'http://0x1.2/p',
+		'http://123/p',
+	])('parses the URL for an uncommon numeric or trailing-dot authority %j', url => {
+		const { serveOptions } = getServeOptions()
+		const canParse = vi.spyOn(URL, 'canParse')
+
+		serveOptions.fetch(createRequest(url), {})
+
+		expect(canParse).toHaveBeenCalledWith(url)
+	})
+
+	test.each([
+		['http://[::1/p', '[::1'],
+		['http://host:99999/p', 'host:99999'],
+		['http://[zz]/p', '[zz]'],
+	])('answers 400 for the malformed Host %j that Bun gives an http URL', async (url, host) => {
+		const { handler, serveOptions } = getServeOptions()
+
+		const response = serveOptions.fetch(createRequest(url, host), {})
+
+		expect(response.status).toBe(400)
+		await expect(response.text()).resolves.toBe('Bad Request')
+		expect(handler).not.toHaveBeenCalled()
+	})
+
+	test.each([
+		'/users/42',
+		'',
+		'users',
+		'ftp://example.com/a',
+	])('answers 400 without calling the handler for the URL %j', async url => {
+		const { handler, serveOptions } = getServeOptions()
+
+		const response = serveOptions.fetch(createRequest(url, 'localhost'), {})
+
+		expect(response.status).toBe(400)
+		await expect(response.text()).resolves.toBe('Bad Request')
+		expect(handler).not.toHaveBeenCalled()
+	})
+
+	test('answers errors with a generic 500 that exposes nothing', async () => {
+		const { serveOptions } = getServeOptions()
+
+		const response = serveOptions.error()
+
+		expect(response.status).toBe(500)
+		await expect(response.text()).resolves.toBe('Internal Server Error')
+	})
+
+	test('passes a configured maxRequestBodySize to Bun.serve', () => {
+		expect(
+			getServeOptions({ maxRequestBodySize: 1024 }).serveOptions
+				.maxRequestBodySize
+		).toBe(1024)
+	})
+
+	test.each([
+		0,
+		-1,
+		1.5,
+		Number.NaN,
+		Number.POSITIVE_INFINITY,
+		Number.MAX_SAFE_INTEGER + 1,
+	])('rejects the invalid maxRequestBodySize %s', maxRequestBodySize => {
+		expect(
+			() => new BunHttpServer(fetchHandler, { maxRequestBodySize })
+		).toThrow(`Invalid bun.maxRequestBodySize: ${maxRequestBodySize}`)
 	})
 })
 

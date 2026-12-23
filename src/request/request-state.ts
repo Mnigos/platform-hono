@@ -82,8 +82,10 @@ function createGetHeaders(ctx: Context) {
  * Node.js spend most of its time in GC.
  */
 class RequestStateRecord implements RequestState {
+	attachedRaw?: Request
 	ctx: Context
 	incoming?: NodeIncoming
+	limitCheckedRaw?: Request
 	method: string
 	on: RequestState['on']
 	options: HonoAdapterOptions
@@ -95,6 +97,7 @@ class RequestStateRecord implements RequestState {
 		const rawRequest = ctx.req.raw
 		this.ctx = ctx
 		this.incoming = getNodeBindings(ctx).incoming
+		this.limitCheckedRaw = rawRequest
 		this.method = rawRequest.method
 		this.on = createRequestOn(this)
 		this.options = options

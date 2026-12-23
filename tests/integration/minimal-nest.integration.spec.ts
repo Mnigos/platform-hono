@@ -494,7 +494,7 @@ describe('minimal Nest integration', () => {
 	})
 
 	test.skipIf(isBunRuntime)(
-		'rejects chunked GET bodies that exceed the global limit',
+		'answers 413 to chunked GET bodies that exceed the global limit',
 		async () => {
 			const app = await startApp(new HonoAdapter({ bodyLimit: 3 }))
 
@@ -504,7 +504,7 @@ describe('minimal Nest integration', () => {
 				).resolves.toBe(200)
 				await expect(
 					getWithChunkedBody(`${app.baseUrl}/hello/42`, ['he', 'll', 'o'])
-				).rejects.toMatchObject({ code: 'ECONNRESET' })
+				).resolves.toBe(413)
 			} finally {
 				await app.close()
 			}

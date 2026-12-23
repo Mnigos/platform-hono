@@ -232,7 +232,7 @@ describe('HonoAdapter', () => {
 		})
 
 		const response = await adapter.hono.request('/disconnect', undefined, {
-			incoming: { socket },
+			incoming: { headers: {}, httpVersionMajor: 1, socket },
 		})
 		const reader = response.body?.getReader()
 
@@ -790,7 +790,11 @@ describe('HonoAdapter', () => {
 		})
 
 		const response = await adapter.hono.request('/node', undefined, {
-			incoming: { socket: new EventEmitter() },
+			incoming: {
+				headers: {},
+				httpVersionMajor: 1,
+				socket: new EventEmitter(),
+			},
 		})
 
 		expect(reply).toBeInstanceOf(Response)
@@ -953,7 +957,7 @@ describe('HonoAdapter', () => {
 		adapter.useStaticAssets('/assets/*', { root: './public' })
 
 		const response = await adapter.hono.request('/assets/app.js', undefined, {
-			incoming: { socket },
+			incoming: { headers: {}, httpVersionMajor: 1, socket },
 		})
 		const reader = response.body?.getReader()
 
