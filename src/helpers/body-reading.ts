@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { Socket } from 'node:net'
 import { PayloadTooLargeException } from '@nestjs/common'
 import type { MultipartLimitScanner } from './multipart-limits'
 
@@ -23,6 +24,8 @@ const DRAIN_MAX_BYTES = 1024 * 1024
 /** How long after the response the rest of such a body may take to arrive. */
 const DRAIN_TIMEOUT_MS = 500
 
+const noop = () => undefined
+
 /**
  * Says `Connection: close` on an HTTP/1.x response whose connection ends
  * with it, so the client never sends another request on it. HTTP/2 forbids
@@ -31,6 +34,32 @@ const DRAIN_TIMEOUT_MS = 500
 function closeConnection(incoming: IncomingMessage, outgoing: ServerResponse) {
 	if (incoming.httpVersionMajor < 2 && !outgoing.headersSent)
 		outgoing.setHeader('connection', 'close')
+}
+
+/**
+ * Keeps reading a socket after a `Connection: close` response until the
+ * returned function is called. Node.js destroys the socket once such a
+ * response is sent (`socket.destroySoon()`), and destroying a socket whose
+ * client is still sending makes the kernel reset the connection (TCP RST),
+ * so the client loses the response (`write EPIPE` in `fetch()`). Until then
+ * only its sending side is ended; the returned function lets the socket be
+ * destroyed again, at once when the response was already sent.
+ */
+function holdSocketOpen(socket: Socket | null | undefined) {
+	const destroySoon = socket?.destroySoon
+	if (!socket || typeof destroySoon !== 'function') return noop
+	let held = true
+	let ended = false
+	socket.destroySoon = () => {
+		if (!held) return destroySoon.call(socket)
+		ended = true
+		socket.end()
+	}
+	return () => {
+		if (!held) return
+		held = false
+		if (ended) destroySoon.call(socket)
+	}
 }
 
 /**
@@ -80,7 +109,9 @@ export function drainIncoming(env: NodeRequestEnvironment | undefined) {
 	if (incoming.readableEnded) return
 	let drained = 0
 	let timer: ReturnType<typeof setTimeout> | undefined
+	const release = holdSocketOpen(incoming.socket)
 	const stop = () => {
+		release()
 		clearTimeout(timer)
 		incoming.off('data', onData)
 		incoming.off('end', stop)
@@ -117,6 +148,23 @@ export function drainIncoming(env: NodeRequestEnvironment | undefined) {
 		outgoing.once('close', abandon)
 	}
 	incoming.resume()
+}
+
+/**
+ * Refuses a Node.js body by its declared length, unread. A body of up to
+ * `DRAIN_MAX_BYTES` is drained as `drainIncoming()` does: closing the
+ * connection with its bytes still unread makes the kernel reset it, and a
+ * client still sending them (`fetch()` uploading a form) loses the `413`
+ * with `write EPIPE`. A longer body is discarded as `discardIncoming()`
+ * does, without reading any of it.
+ */
+export function rejectIncomingBody(
+	env: NodeRequestEnvironment & { incoming: IncomingMessage },
+	declaredLength: number
+) {
+	if (declaredLength > DRAIN_MAX_BYTES)
+		discardIncoming(env.incoming, env.outgoing)
+	else drainIncoming(env)
 }
 
 /**

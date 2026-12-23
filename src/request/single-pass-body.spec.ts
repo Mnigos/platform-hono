@@ -475,13 +475,15 @@ describe('single-pass request bodies', () => {
 	})
 
 	test.each([
-		[1, true],
-		[2, false],
-	])('refuses a declared length over the limit on Node.js HTTP/%i unread, on IncomingMessage', async (httpVersionMajor, connectionClose) => {
+		// Past the drain limit: none of it is read.
+		[1, String(1024 * 1024 + 1), true],
+		// HTTP/2 ends only the stream.
+		[2, '1000', false],
+	])('refuses a declared length over the limit on Node.js HTTP/%i unread, on IncomingMessage (Content-Length %s)', async (httpVersionMajor, contentLength, connectionClose) => {
 		const adapter = createLimitedAdapter(4)
 		const body = new Readable({ read: () => undefined })
 		const env = createChunkedNodeEnv([], httpVersionMajor, body, {
-			'content-length': '1000',
+			'content-length': contentLength,
 		})
 		const pause = vi.spyOn(env.incoming, 'pause')
 		const destroy = vi.spyOn(env.incoming, 'destroy')
@@ -500,6 +502,35 @@ describe('single-pass request bodies', () => {
 		expect(destroy).toHaveBeenCalledOnce()
 	})
 
+	test('drains a declared length over the limit on Node.js HTTP/1 within the drain limit, on IncomingMessage', async () => {
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+		try {
+			const adapter = createLimitedAdapter(4)
+			const body = new Readable({ read: () => undefined })
+			const env = createChunkedNodeEnv([], 1, body, {
+				'content-length': '1000',
+			})
+			const destroy = vi.spyOn(env.incoming, 'destroy')
+			const request = createNodeServerRequest(env)
+
+			const response = await postNodeRequest(adapter, env, request)
+			body.push(Buffer.alloc(1000))
+
+			expect(response.status).toBe(413)
+			expect(hasSymbol(request, 'requestCache')).toBe(false)
+			expect(env.outgoing.setHeader).toHaveBeenCalledWith('connection', 'close')
+			expect(env.incoming.isPaused()).toBe(false)
+			env.outgoing.emit('finish')
+			expect(destroy).not.toHaveBeenCalled()
+			vi.advanceTimersByTime(500)
+			// The client never ended the body: it is destroyed after the drain.
+			expect(destroy).toHaveBeenCalledOnce()
+			expect(env.incoming.listenerCount('data')).toBe(0)
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
 	test('drains the rest of a Node.js HTTP/1.x body over the limit, and says Connection: close', async () => {
 		const adapter = createLimitedAdapter(4)
 		const env = createChunkedNodeEnv(['{"a":', '"too long"}', '"more"'])
@@ -516,6 +547,27 @@ describe('single-pass request bodies', () => {
 		expect(destroy).not.toHaveBeenCalled()
 		expect(env.incoming.listenerCount('data')).toBe(0)
 		expect(env.incoming.listenerCount('end')).toBe(0)
+	})
+
+	test('keeps reading the socket after the Connection: close response until the drained body ends', async () => {
+		const adapter = createLimitedAdapter(4)
+		const body = new Readable({ read: () => undefined })
+		body.push('{"a":"too long"}')
+		const env = createChunkedNodeEnv([], 1, body)
+		const destroySoon = vi.fn()
+		const socket = { destroySoon, end: vi.fn() }
+		Object.assign(env.incoming, { socket })
+
+		const response = await postNodeRequest(adapter, env)
+		// What Node.js does once a `Connection: close` response is sent.
+		socket.destroySoon()
+
+		expect(response.status).toBe(413)
+		expect(socket.end).toHaveBeenCalledOnce()
+		expect(destroySoon).not.toHaveBeenCalled()
+		body.push(null)
+		await new Promise(resolve => env.incoming.once('end', resolve))
+		expect(destroySoon).toHaveBeenCalledOnce()
 	})
 
 	test('destroys a Node.js HTTP/1.x body over the limit that does not end soon after the response', async () => {
