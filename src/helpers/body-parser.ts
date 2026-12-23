@@ -164,8 +164,12 @@ async function readBodyBytes(ctx: Context, isFormBody: boolean) {
 		// is replaced once something read it or holds a reader on it.
 		if (!state.pendingRawRequest) {
 			const current = ctx.req.raw
-			if (current.bodyUsed || current.body?.locked)
+			if (current.bodyUsed || current.body?.locked) {
+				// The new copy is created from `current`, so its metadata (headers
+				// middleware edited on it) describes the request until then.
+				if (current !== state.rawRequest) state.currentRaw = current
 				replaceRawRequest(ctx, () => createUnreadRequest(current, buffered))
+			}
 		}
 		return buffered
 	}

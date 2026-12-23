@@ -47,6 +47,7 @@ const REQUEST_METADATA_DESCRIPTORS = {
 } as const satisfies PropertyDescriptorMap
 
 const GUARDED_METADATA = ['header', 'method', 'url'] as const
+type GuardedMetadata = (typeof GUARDED_METADATA)[number]
 const GUARD_FUNCTIONS = new Set<unknown>([
 	REQUEST_METADATA_DESCRIPTORS.header.value,
 	REQUEST_METADATA_DESCRIPTORS.method.get,
@@ -61,30 +62,54 @@ const GUARD_FUNCTIONS = new Set<unknown>([
  * for every request, as the definitions cost more than they save when
  * nothing reads them.
  *
- * Returns the function that takes the definitions off again and puts back
- * the request's own properties they covered (such as a `header()` wrapper
- * other middleware defined), or `undefined` when nothing was defined. A
- * property something redefined since is left as it is.
+ * Only Hono's own metadata is covered: an own property other middleware
+ * defined (such as a `header()` wrapper) stays in place and is read as it
+ * is, even when it creates the lazy copy. A request that cannot take the
+ * definitions (not extensible, or with a non-configurable one of these
+ * properties) is left untouched.
+ *
+ * Returns the function that takes the definitions off again, or `undefined`
+ * when nothing was defined. A property something redefined since is left as
+ * it is.
  */
 export function guardRequestMetadata(ctx: Context) {
 	if (!getExistingState(ctx)?.pendingRawRequest) return
 	const request = ctx.req as Context['req'] & Record<string, unknown>
-	const previous = GUARDED_METADATA.map(name =>
-		Object.getOwnPropertyDescriptor(request, name)
-	)
-	Object.defineProperties(request, REQUEST_METADATA_DESCRIPTORS)
+	if (!Object.isExtensible(request)) return
+	const guarded: GuardedMetadata[] = []
+	for (const name of GUARDED_METADATA) {
+		const descriptor = Object.getOwnPropertyDescriptor(request, name)
+		if (descriptor?.configurable === false) return
+		if (!descriptor) guarded.push(name)
+	}
+	if (guarded.length === 0) return
+	for (const name of guarded)
+		Object.defineProperty(request, name, REQUEST_METADATA_DESCRIPTORS[name])
 	let restored = false
 	return () => {
 		if (restored) return
 		restored = true
-		GUARDED_METADATA.forEach((name, index) => {
+		for (const name of guarded) {
 			const current = Object.getOwnPropertyDescriptor(request, name)
-			if (!GUARD_FUNCTIONS.has(current?.value ?? current?.get)) return
-			const descriptor = previous[index]
-			if (descriptor) Object.defineProperty(request, name, descriptor)
-			else delete request[name]
-		})
+			if (GUARD_FUNCTIONS.has(current?.value ?? current?.get))
+				delete request[name]
+		}
 	}
+}
+
+/**
+ * A header of `ctx.req`: through a `header()` other middleware defined on
+ * it (which can create a lazy `ctx.req.raw`), or without creating one, as
+ * `getCurrentRequestHeader()` reads it. `name` is lowercase.
+ */
+export function readContextRequestHeader(ctx: Context, name: string) {
+	const request = ctx.req
+	if (Object.hasOwn(request, 'header')) {
+		const header = Object.getOwnPropertyDescriptor(request, 'header')
+		if (!GUARD_FUNCTIONS.has(header?.value ?? header?.get))
+			return request.header(name)
+	}
+	return getCurrentRequestHeader(ctx, name)
 }
 
 function getStateOf(request: Context['req']) {

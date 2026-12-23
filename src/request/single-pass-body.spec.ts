@@ -574,20 +574,9 @@ describe('single-pass request bodies', () => {
 		expect(destroy).toHaveBeenCalledOnce()
 	})
 
-	test('lets a dynamic CORS delegate read request metadata without creating the unread copy, and keeps a header() wrapper', async () => {
+	test('lets a dynamic CORS delegate read request metadata without creating the unread copy', async () => {
 		const adapter = new HonoAdapter()
 		adapter.initHttpServer({})
-		let wrapper: unknown
-		adapter.hono.use('/echo', async (ctx, next) => {
-			const header = ctx.req.header.bind(ctx.req)
-			wrapper = (...args: Parameters<typeof header>) => header(...args)
-			Object.defineProperty(ctx.req, 'header', {
-				configurable: true,
-				value: wrapper,
-				writable: true,
-			})
-			await next()
-		})
 		let seen: unknown
 		adapter.enableCors((req, callback) => {
 			const request = req as unknown as Context['req']
@@ -603,7 +592,7 @@ describe('single-pass request bodies', () => {
 		let downstream: unknown
 		adapter.hono.use('/echo', async (ctx, next) => {
 			downstream = {
-				header: ctx.req.header === wrapper,
+				header: Object.getOwnPropertyDescriptor(ctx.req, 'header'),
 				method: Object.getOwnPropertyDescriptor(ctx.req, 'method'),
 				pending: getState(ctx).pendingRawRequest !== undefined,
 				url: Object.getOwnPropertyDescriptor(ctx.req, 'url'),
@@ -640,7 +629,7 @@ describe('single-pass request bodies', () => {
 			url: 'http://localhost/echo?a=1',
 		})
 		expect(downstream).toEqual({
-			header: true,
+			header: undefined,
 			method: undefined,
 			pending: true,
 			url: undefined,
@@ -707,6 +696,179 @@ describe('single-pass request bodies', () => {
 		await expect(response.json()).resolves.toEqual({
 			body: { a: 3 },
 			replay: '{"a":3}',
+		})
+	})
+	test('rejects a Node.js HTTP/1.x body over the limit by the Content-Length it was framed by, not one edited on its Fetch headers', async () => {
+		const adapter = createLimitedAdapter(4)
+		adapter.addSecurityHook(request => {
+			request.raw.headers.set('content-length', '1')
+			return
+		})
+		const body = `{"a":"${'x'.repeat(992)}"}`
+		const env = createChunkedNodeEnv([body], 1, undefined, {
+			'content-length': String(body.length),
+		})
+
+		const response = await postNodeRequest(adapter, env)
+
+		expect(body).toHaveLength(1000)
+		expect(response.status).toBe(413)
+	})
+
+	test('keeps the headers middleware edited on a created copy while its replacement is pending', async () => {
+		const adapter = new HonoAdapter()
+		// Registered before initHttpServer(), so the default parsers run after it.
+		adapter.hono.use('/echo', async (ctx, next) => {
+			ctx.req.raw.headers.set('host', 'edited.test')
+			ctx.req.raw.body?.getReader()
+			await next()
+		})
+		adapter.initHttpServer({})
+		adapter.post('/echo', async (req, ctx) => {
+			const state = getState(ctx)
+			const before = {
+				hostname: adapter.getRequestHostname(req as never),
+				pending: state.pendingRawRequest !== undefined,
+			}
+			const replay = await ctx.req.raw.text()
+			adapter.reply(ctx, {
+				after: adapter.getRequestHostname(req as never),
+				before,
+				body: getNestHonoRequest(req).body,
+				replay,
+			})
+		})
+
+		const response = await postChunks(adapter, '/echo', [
+			encoder.encode('{"a":'),
+			encoder.encode('4}'),
+		])
+
+		await expect(response.json()).resolves.toEqual({
+			after: 'edited.test',
+			before: { hostname: 'edited.test', pending: true },
+			body: { a: 4 },
+			replay: '{"a":4}',
+		})
+	})
+
+	test('leaves a request with non-configurable metadata unguarded for a dynamic CORS delegate', async () => {
+		const adapter = new HonoAdapter()
+		adapter.initHttpServer({})
+		adapter.hono.use('/echo', async (ctx, next) => {
+			Object.defineProperty(ctx.req, 'method', {
+				configurable: false,
+				value: 'POST',
+			})
+			await next()
+		})
+		let seen: unknown
+		adapter.enableCors((req, callback) => {
+			const request = req as unknown as Context['req']
+			seen = { method: request.method, origin: request.header('origin') }
+			callback(null, { origin: true })
+		})
+		let downstream: unknown
+		adapter.hono.use('/echo', async (ctx, next) => {
+			downstream = {
+				header: Object.getOwnPropertyDescriptor(ctx.req, 'header'),
+				url: Object.getOwnPropertyDescriptor(ctx.req, 'url'),
+			}
+			await next()
+		})
+		adapter.post('/echo', (req, ctx) => {
+			adapter.reply(ctx, { body: getNestHonoRequest(req).body })
+		})
+
+		const response = await adapter.hono.request('/echo', {
+			body: new ReadableStream({
+				start(controller) {
+					controller.enqueue(encoder.encode('{"a":5}'))
+					controller.close()
+				},
+			}),
+			duplex: 'half',
+			headers: {
+				'content-type': 'application/json',
+				origin: 'https://app.test',
+			},
+			method: 'POST',
+		} as RequestInit & { duplex: 'half' })
+
+		expect(response.status).toBe(200)
+		expect(response.headers.get('access-control-allow-origin')).toBe(
+			'https://app.test'
+		)
+		await expect(response.json()).resolves.toEqual({ body: { a: 5 } })
+		expect(seen).toEqual({ method: 'POST', origin: 'https://app.test' })
+		expect(downstream).toEqual({ header: undefined, url: undefined })
+	})
+
+	test('reads a header() wrapper earlier middleware defined in a dynamic CORS delegate and origin callback', async () => {
+		const adapter = new HonoAdapter()
+		adapter.initHttpServer({})
+		let wrapper: unknown
+		adapter.hono.use('/echo', async (ctx, next) => {
+			const header = ctx.req.header.bind(ctx.req)
+			wrapper = (name?: string) =>
+				name?.toLowerCase() === 'origin' ? 'https://wrapped.test' : header(name)
+			Object.defineProperty(ctx.req, 'header', {
+				configurable: true,
+				value: wrapper,
+				writable: true,
+			})
+			await next()
+		})
+		let seen: unknown
+		const origins: (string | undefined)[] = []
+		adapter.enableCors((req, callback) => {
+			const request = req as unknown as Context['req']
+			seen = { method: request.method, origin: request.header('origin') }
+			callback(null, {
+				origin: (origin, done) => {
+					origins.push(origin)
+					done(null, origin === 'https://wrapped.test')
+				},
+			})
+		})
+		let downstream: unknown
+		adapter.hono.use('/echo', async (ctx, next) => {
+			downstream = {
+				header: ctx.req.header === wrapper,
+				method: Object.getOwnPropertyDescriptor(ctx.req, 'method'),
+				url: Object.getOwnPropertyDescriptor(ctx.req, 'url'),
+			}
+			await next()
+		})
+		adapter.post('/echo', (req, ctx) => {
+			adapter.reply(ctx, { body: getNestHonoRequest(req).body })
+		})
+
+		const response = await adapter.hono.request('/echo', {
+			body: new ReadableStream({
+				start(controller) {
+					controller.enqueue(encoder.encode('{"a":6}'))
+					controller.close()
+				},
+			}),
+			duplex: 'half',
+			headers: {
+				'content-type': 'application/json',
+				origin: 'https://app.test',
+			},
+			method: 'POST',
+		} as RequestInit & { duplex: 'half' })
+
+		expect(response.headers.get('access-control-allow-origin')).toBe(
+			'https://wrapped.test'
+		)
+		await expect(response.json()).resolves.toEqual({ body: { a: 6 } })
+		expect(seen).toEqual({ method: 'POST', origin: 'https://wrapped.test' })
+		expect(origins).toEqual(['https://wrapped.test'])
+		expect(downstream).toEqual({
+			header: true,
+			method: undefined,
+			url: undefined,
 		})
 	})
 })

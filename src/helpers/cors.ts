@@ -10,8 +10,8 @@ import { getNestRequest } from '../request/nest-request'
 import {
 	getCurrentRequestMethod,
 	guardRequestMetadata,
+	readContextRequestHeader,
 } from '../request/request-metadata'
-import { getCurrentRequestHeader } from '../request/request-state-core'
 import { mergeVary, restoreVary } from '../response/vary'
 
 export type NestCorsOptions = Exclude<
@@ -183,7 +183,9 @@ function createPreflightResponse(
  * The delegate, the origin callback, and Hono's `cors()` read `ctx.req`,
  * which would create a lazy body copy: the request metadata is guarded while
  * they run, and unguarded before the next handler runs and on every exit, so
- * later middleware sees `ctx.req` as it was.
+ * later middleware sees `ctx.req` as it was. A `header()` wrapper earlier
+ * middleware defined on `ctx.req` is not guarded: the delegate and the
+ * origin read go through it, at the cost of creating the lazy copy.
  */
 export function createCorsMiddleware(options: NestCorsOptions = {}) {
 	const isDynamic = isOriginDynamic(options)
@@ -214,7 +216,7 @@ async function handleCors(
 			: options
 	const origin = await resolveCorsOrigin(
 		resolvedOptions.origin,
-		getCurrentRequestHeader(ctx, 'origin')
+		readContextRequestHeader(ctx, 'origin')
 	)
 	const vary = varyOrigin(isDynamic, origin) ? 'Origin' : undefined
 	if (origin === false) {

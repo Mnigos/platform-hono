@@ -6,6 +6,7 @@ import {
 	type HonoAdapterOptions,
 	type RequestSizeLimit,
 } from '../options'
+import { readRequestHeader } from '../request/request-headers'
 import { hasTrustedFraming } from '../request/request-state'
 import {
 	getCurrentRequestHeader,
@@ -91,21 +92,37 @@ function enforceRawBodyLimit(
 	errorMessage: string,
 	multipartScanner?: MultipartLimitScanner
 ) {
+	const trustedFraming = hasTrustedFraming(ctx)
 	const contentLength = parseContentLength(
-		getCurrentRequestHeader(ctx, 'content-length')
+		getFramingHeader(ctx, 'content-length', trustedFraming)
 	)
 	if (contentLength !== undefined) {
 		if (contentLength > maxBytes || contentLength > Number.MAX_SAFE_INTEGER)
 			return rejectDeclaredLength(ctx, errorMessage)
 		if (
 			!multipartScanner &&
-			getCurrentRequestHeader(ctx, 'transfer-encoding') === undefined &&
-			hasTrustedFraming(ctx)
+			trustedFraming &&
+			getFramingHeader(ctx, 'transfer-encoding', trustedFraming) === undefined
 		)
 			return
 	}
 
 	return readBodyWithinLimit(ctx, maxBytes, errorMessage, multipartScanner)
+}
+
+/**
+ * A header that frames the body (`Content-Length`, `Transfer-Encoding`). Over
+ * trusted HTTP/1.x framing on Node.js it is read from Node's parsed headers,
+ * the ones the transport framed the body by: middleware can edit the Fetch
+ * headers in place (`ctx.req.raw.headers.set('content-length', '1')`), but
+ * the socket still carries the body the client sent. Other requests are
+ * framed by their own Fetch headers.
+ */
+function getFramingHeader(ctx: Context, name: string, trustedFraming: boolean) {
+	const state = trustedFraming ? getExistingState(ctx) : undefined
+	if (state?.incoming)
+		return readRequestHeader(state.rawRequest, state.incoming, name)
+	return getCurrentRequestHeader(ctx, name)
 }
 
 /**
