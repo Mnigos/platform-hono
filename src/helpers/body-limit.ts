@@ -18,11 +18,11 @@ import { ownsIncoming, ownsUnreadIncoming } from '../server/node-internals'
 import {
 	type CollectedBody,
 	concatChunks,
-	discardIncoming,
 	drainIncoming,
 	type NodeRequestEnvironment,
 	readIncomingBody,
 	readStreamBody,
+	rejectIncomingBody,
 } from './body-reading'
 import {
 	createMultipartLimitScanner,
@@ -64,7 +64,7 @@ export function enforceRequestBodyLimit(
 			getCurrentRequestHeader(ctx, 'content-length')
 		)
 		if (contentLength !== undefined && contentLength > Number.MAX_SAFE_INTEGER)
-			return rejectDeclaredLength(ctx, 'Payload too large')
+			return rejectDeclaredLength(ctx, 'Payload too large', contentLength)
 		return
 	}
 
@@ -98,7 +98,7 @@ function enforceRawBodyLimit(
 	)
 	if (contentLength !== undefined) {
 		if (contentLength > maxBytes || contentLength > Number.MAX_SAFE_INTEGER)
-			return rejectDeclaredLength(ctx, errorMessage)
+			return rejectDeclaredLength(ctx, errorMessage, contentLength)
 		if (
 			!multipartScanner &&
 			trustedFraming &&
@@ -127,12 +127,16 @@ function getFramingHeader(ctx: Context, name: string, trustedFraming: boolean) {
 
 /**
  * Refuses a body by its declared `Content-Length`, unread. An unchanged
- * `@hono/node-server` request is discarded on Node's `IncomingMessage`
- * (`Connection: close` over HTTP/1.x, destroyed after the response), without
+ * `@hono/node-server` request is refused on Node's `IncomingMessage`
+ * (`Connection: close` over HTTP/1.x, see `rejectIncomingBody`), without
  * creating the Fetch body stream only to cancel it; other requests cancel
  * their Fetch body.
  */
-async function rejectDeclaredLength(ctx: Context, errorMessage: string) {
+async function rejectDeclaredLength(
+	ctx: Context,
+	errorMessage: string,
+	contentLength: number
+) {
 	const env = ctx.env as NodeRequestEnvironment | undefined
 	const incoming = env?.incoming
 	const state = getExistingState(ctx)
@@ -142,11 +146,11 @@ async function rejectDeclaredLength(ctx: Context, errorMessage: string) {
 		isOriginalRequest(state) &&
 		ownsIncoming(state.rawRequest, incoming)
 	)
-		discardIncoming(incoming, env.outgoing)
+		rejectIncomingBody({ ...env, incoming }, contentLength)
 	else if (!state?.pendingRawRequest) {
 		const body = ctx.req.raw.body
 		if (body) await body.cancel().catch(() => undefined)
-		else if (incoming) discardIncoming(incoming, env.outgoing)
+		else if (incoming) rejectIncomingBody({ ...env, incoming }, contentLength)
 	}
 	throw new PayloadTooLargeException(errorMessage)
 }
@@ -237,7 +241,7 @@ async function enforceIncomingBodyLimit(
 		contentLength !== undefined &&
 		(contentLength > maxBytes || contentLength > Number.MAX_SAFE_INTEGER)
 	) {
-		discardIncoming(incoming, env.outgoing)
+		rejectIncomingBody(env, contentLength)
 		throw new PayloadTooLargeException(errorMessage)
 	}
 	// Only HTTP/1.x proves a missing body by its headers: an HTTP/2 stream can

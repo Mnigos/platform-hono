@@ -1,5 +1,6 @@
 import 'reflect-metadata'
 import { type IncomingHttpHeaders, request, type Server } from 'node:http'
+import { connect } from 'node:net'
 import type { NestApplicationOptions } from '@nestjs/common'
 import {
 	Body,
@@ -124,6 +125,55 @@ interface RawResponse {
 	body: string
 	headers: IncomingHttpHeaders
 	status?: number
+}
+
+const HEADER_BLOCK_END = '\r\n\r\n'
+
+/**
+ * The response in `raw` bytes read from a socket once all of it arrived
+ * (framed by `Content-Length` or chunked), or `undefined` before that.
+ */
+function parseRawResponse(raw: Buffer): RawResponse | undefined {
+	const end = raw.indexOf(HEADER_BLOCK_END)
+	if (end === -1) return
+	const [statusLine = '', ...lines] = raw
+		.subarray(0, end)
+		.toString('latin1')
+		.split('\r\n')
+	const headers: IncomingHttpHeaders = {}
+	for (const line of lines) {
+		const colon = line.indexOf(':')
+		const name = line.slice(0, colon).trim().toLowerCase()
+		const value = line.slice(colon + 1).trim()
+		headers[name] = headers[name] ? `${headers[name]}, ${value}` : value
+	}
+	const body = raw.subarray(end + HEADER_BLOCK_END.length)
+	const status = Number(statusLine.split(' ')[1])
+	if (headers['transfer-encoding'] === 'chunked') {
+		const decoded = decodeChunkedBody(body)
+		return decoded === undefined
+			? undefined
+			: { body: decoded, headers, status }
+	}
+	const length = Number(headers['content-length'] ?? 0)
+	if (body.length < length) return
+	return { body: body.subarray(0, length).toString(), headers, status }
+}
+
+/** A complete chunked body as text, or `undefined` while it is incomplete. */
+function decodeChunkedBody(body: Buffer) {
+	const parts: Buffer[] = []
+	let offset = 0
+	for (;;) {
+		const lineEnd = body.indexOf('\r\n', offset)
+		if (lineEnd === -1) return
+		const size = Number.parseInt(body.subarray(offset, lineEnd).toString(), 16)
+		if (size === 0) return Buffer.concat(parts).toString()
+		const start = lineEnd + 2
+		if (body.length < start + size + 2) return
+		parts.push(body.subarray(start, start + size))
+		offset = start + size + 2
+	}
 }
 
 /** Posts a body in chunks with `Transfer-Encoding: chunked`. */
@@ -355,7 +405,10 @@ describe('single-pass request bodies', () => {
 	 * Sends `writes` chunks of `chunk` on one connection, one after another,
 	 * until the response arrives. Resolves with the response and whether the
 	 * server closed the connection after it; a write failing after the
-	 * response does not count.
+	 * response does not count. A raw socket, as Bun 1.3's `node:http` client
+	 * hands out no response before the request body ends. `Bun.serve` keeps
+	 * reading a rejected body's connection, which the adapter has no say over,
+	 * so on Bun the client drops it once the response arrived.
 	 */
 	function postUntilAnswered(
 		url: string,
@@ -363,39 +416,41 @@ describe('single-pass request bodies', () => {
 		writes: number,
 		headers: Record<string, string>
 	) {
+		const { host, hostname, pathname, port } = new URL(url)
+		const chunked = headers['transfer-encoding'] === 'chunked'
+		const frame = chunked
+			? `${Buffer.byteLength(chunk).toString(16)}\r\n${chunk}\r\n`
+			: chunk
 		return new Promise<RawResponse & { closed: Promise<void> }>(
 			(resolve, reject) => {
 				let done = false
-				let markClosed: () => void = () => undefined
-				const closed = new Promise<void>(resolveClosed => {
-					markClosed = resolveClosed
-				})
-				const client = request(
-					url,
-					{ agent: false, headers, method: 'POST' },
-					res => {
-						const received: Buffer[] = []
-						res.on('data', data => received.push(Buffer.from(data)))
-						res.on('end', () => {
-							done = true
-							resolve({
-								body: Buffer.concat(received).toString(),
-								closed,
-								headers: res.headers,
-								status: res.statusCode,
-							})
-						})
-					}
+				let received: Buffer = Buffer.alloc(0)
+				const socket = connect(Number(port), hostname)
+				const closed = new Promise<void>(resolveClosed =>
+					socket.once('close', () => resolveClosed())
 				)
-				client.on('socket', socket => socket.once('close', () => markClosed()))
-				client.on('error', error => {
+				socket.on('data', (data: Buffer) => {
+					received = Buffer.concat([received, data])
+					const response = parseRawResponse(received)
+					if (!response || done) return
+					done = true
+					resolve({ ...response, closed })
+					if (isBun) socket.destroy()
+				})
+				socket.on('error', error => {
 					if (!done) reject(error)
 				})
+				const head = Object.entries(headers)
+					.map(([name, value]) => `${name}: ${value}\r\n`)
+					.join('')
+				socket.write(
+					`POST ${pathname} HTTP/1.1\r\nHost: ${host}\r\n${head}\r\n`
+				)
 				let written = 0
 				const write = () => {
-					if (done || written >= writes) return
+					if (done || socket.destroyed || written >= writes) return
 					written += 1
-					client.write(chunk, () => setTimeout(write, 1))
+					socket.write(frame, () => setTimeout(write, 1))
 				}
 				write()
 			}
@@ -436,8 +491,10 @@ describe('single-pass request bodies', () => {
 			)
 			expect(response.status).toBe(413)
 			expect(JSON.parse(response.body)).toMatchObject({ statusCode: 413 })
-			if (!isBun) expect(response.headers.connection).toBe('close')
-			await response.closed
+			if (!isBun) {
+				expect(response.headers.connection).toBe('close')
+				await response.closed
+			}
 		} finally {
 			await app.close()
 		}
@@ -454,8 +511,10 @@ describe('single-pass request bodies', () => {
 			)
 			expect(response.status).toBe(413)
 			expect(JSON.parse(response.body)).toMatchObject({ statusCode: 413 })
-			if (!isBun) expect(response.headers.connection).toBe('close')
-			await response.closed
+			if (!isBun) {
+				expect(response.headers.connection).toBe('close')
+				await response.closed
+			}
 		} finally {
 			await app.close()
 		}
