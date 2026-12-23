@@ -30,7 +30,7 @@
   },
   "scripts": {
     "bench": "bash bench/run.sh",
-    "bench:matrix": "bun run build && bun bench/matrix.mjs",
+    "bench:matrix": "bun run build >&2 && bun bench/matrix.mjs",
     "build": "rm -rf dist && dts-bundle-generator --project tsconfig.build.json --no-banner --silent --export-referenced-types=false -o dist/index.d.ts src/index.ts && bun build src/index.ts --outfile dist/index.js --target node --format esm --packages external --sourcemap=none",
     "changeset": "changeset",
     "check": "ultracite check",

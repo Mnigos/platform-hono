@@ -1,6 +1,6 @@
 // Raw keep-alive HTTP/1.1 load generator for bench/matrix.mjs. Each worker
-// thread runs this file with `workerData` and posts back its counts and a
-// latency histogram.
+// thread runs this file with `workerData`, posts `ready`, waits for `start`,
+// and posts back its counts and a latency histogram.
 import { connect } from 'node:net'
 import { isMainThread, parentPort, workerData } from 'node:worker_threads'
 
@@ -126,9 +126,11 @@ function runSocket({ deadline, method, port, request, stopAt }, handlers) {
 			handlers.onError(reason)
 			socket.destroy()
 		}
-		const send = () => {
+		// The first request keeps the timer armed before connecting, so its
+		// timeout includes the connect; later keep-alive requests get a fresh one.
+		const send = (rearm = true) => {
 			buffer = Buffer.alloc(0)
-			arm()
+			if (rearm) arm()
 			sentAt = performance.now()
 			socket.write(request)
 		}
@@ -152,7 +154,7 @@ function runSocket({ deadline, method, port, request, stopAt }, handlers) {
 			socket.destroy()
 		}
 		arm()
-		socket.on('connect', send)
+		socket.on('connect', () => send(false))
 		socket.on('data', data => {
 			if (!pending) return
 			buffer = buffer.length ? Buffer.concat([buffer, data]) : data
@@ -222,4 +224,11 @@ export async function sendOnce(port, request, method) {
 	return response
 }
 
-if (!isMainThread) parentPort.postMessage(await load(workerData))
+// The worker reports `ready` once loaded and starts its load on `start`, so
+// the main thread can start every worker's clock together.
+if (!isMainThread) {
+	parentPort.once('message', async () => {
+		parentPort.postMessage(await load(workerData))
+	})
+	parentPort.postMessage('ready')
+}
