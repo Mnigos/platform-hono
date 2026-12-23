@@ -37,6 +37,11 @@ interface RawResponse {
 }
 
 const isBunRuntime = 'Bun' in globalThis
+// Bun 1.3's server writes `Content-Length: 0` on every 204 and keeps only
+// the last value of a repeated request header; Bun 1.4 does neither.
+const isBun13 =
+	isBunRuntime &&
+	globalThis.Bun.semver.order(globalThis.Bun.version, '1.4.0') < 0
 const ORIGIN = 'https://app.test'
 const TRUSTED_ORIGIN = /\.trusted\.test$/
 const HEADER_BLOCK_END = '\r\n\r\n'
@@ -151,7 +156,9 @@ describe('production fast path', () => {
 				'Origin, Access-Control-Request-Headers'
 			)
 			expect(preflight.headers.has('content-type')).toBe(false)
-			expect(preflight.headers.has('content-length')).toBe(false)
+			expect(preflight.headers.get('content-length')).toEqual(
+				isBun13 ? ['0'] : undefined
+			)
 
 			const denied = await send(app.baseUrl, 'GET', '/returns/string', [
 				'Origin: https://attacker.test',
@@ -342,7 +349,7 @@ describe('production fast path', () => {
 			expect(nest).toMatchObject({
 				accept: '*/*',
 				cookie: 'a=1; b=2',
-				'x-dup': 'a, b',
+				'x-dup': isBun13 ? 'b' : 'a, b',
 			})
 			expect(requestLayerSpy).not.toHaveBeenCalled()
 		} finally {
