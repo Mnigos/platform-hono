@@ -31,6 +31,8 @@ import { getNestRequest } from './request/nest-request'
 import { ParserRegistry } from './request/parser-registry'
 import { createRequestLayer } from './request/request-layer'
 import { getRequestState } from './request/request-state'
+import { getReplyContentType } from './response/adapter-headers'
+import { bufferAdapterHeader } from './response/context-tracking'
 import { type RouteArguments, RouteRegistry } from './routing/route-registry'
 import { type BunFastPath, createBunFastPath } from './server/bun-fast-path'
 import { createServer, type HonoHttpServer } from './server/create-server'
@@ -170,16 +172,19 @@ export class HonoAdapter extends AbstractHttpAdapter<
 		}
 
 		const bodyRecord = body as Record<string, unknown> | undefined
+		const effectiveStatus =
+			statusCode ??
+			getRequestState(ctx, this.adapterOptions).statusCode ??
+			(bodyRecord?.statusCode as number | undefined)
 
-		if (
-			bodyRecord?.statusCode &&
-			(bodyRecord.statusCode as number) >= HttpStatus.BAD_REQUEST &&
-			!isJsonContentType(this.getHeader(ctx, 'Content-Type'))
-		) {
-			this.logger.warn(
-				"Content-Type doesn't match Reply body, you might need a custom ExceptionFilter for non-JSON responses"
-			)
-			this.setHeader(ctx, 'Content-Type', 'application/json')
+		if (effectiveStatus && effectiveStatus >= HttpStatus.BAD_REQUEST) {
+			const contentType = getReplyContentType(ctx)
+			if (contentType !== null && !isJsonContentType(contentType)) {
+				this.logger.warn(
+					"Content-Type doesn't match Reply body, you might need a custom ExceptionFilter for non-JSON responses"
+				)
+				this.setHeader(ctx, 'Content-Type', 'application/json')
+			}
 		}
 
 		getFinalizedResponse(ctx, body)
@@ -246,12 +251,15 @@ export class HonoAdapter extends AbstractHttpAdapter<
 		return ctx.res.headers.get(name)
 	}
 
+	/** Buffered while the context is untouched (see `bufferAdapterHeader`). */
 	setHeader(ctx: Context, name: string, value: string) {
+		if (bufferAdapterHeader(ctx, name, value)) return
 		markResponseHeadersSet(ctx)
 		ctx.res.headers.set(name, value)
 	}
 
 	appendHeader(ctx: Context, name: string, value: string) {
+		if (bufferAdapterHeader(ctx, name, value, true)) return
 		markResponseHeadersSet(ctx)
 		ctx.res.headers.append(name, value)
 	}

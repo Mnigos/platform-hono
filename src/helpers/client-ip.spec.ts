@@ -5,10 +5,6 @@ function createContext(
 	headers: Record<string, string>,
 	remoteAddress?: string
 ) {
-	const normalizedHeaders = new Map(
-		Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value])
-	)
-
 	return {
 		env: remoteAddress
 			? {
@@ -21,9 +17,7 @@ function createContext(
 					},
 				}
 			: {},
-		req: {
-			header: (name: string) => normalizedHeaders.get(name.toLowerCase()),
-		},
+		req: { raw: new Request('http://localhost/', { headers }) },
 	} as unknown as Context
 }
 
@@ -115,5 +109,94 @@ describe('client IP extraction', () => {
 
 		expect(extractClientIp(ctx, {})).toBe('::ffff:198.51.100.20')
 		expect(requestIP).toHaveBeenCalledWith(raw)
+	})
+	test('splits Forwarded elements and parameters outside quoted strings', () => {
+		const ctx = createContext({
+			forwarded:
+				'for="[2001:db8::1]:443";proto=https;by="a,b;c", for=198.51.100.1',
+		})
+
+		expect(
+			extractClientIp(ctx, {
+				trustProxy: { headers: ['Forwarded'], trustedHops: 2 },
+			})
+		).toBe('2001:db8::1')
+	})
+
+	test('keeps escaped quotes inside a quoted Forwarded value', () => {
+		const ctx = createContext(
+			{
+				forwarded: 'for="\\", for=203.0.113.9", for=198.51.100.1',
+			},
+			'192.0.2.20'
+		)
+
+		expect(
+			extractClientIp(ctx, { trustProxy: { headers: ['forwarded'] } })
+		).toBe('198.51.100.1')
+		expect(
+			extractClientIp(ctx, {
+				trustProxy: { headers: ['forwarded'], trustedHops: 2 },
+			})
+		).toBe('192.0.2.20')
+	})
+
+	test.each([
+		['forwarded', 'for=203.0.113.9, , for=198.51.100.1'],
+		['forwarded', 'for=203.0.113.9, proto=https, for=198.51.100.1'],
+		['x-forwarded-for', '203.0.113.9, , 198.51.100.1'],
+	])('uses the direct peer when the trusted %s hop slot is empty', (header, value) => {
+		const ctx = createContext({ [header]: value }, '192.0.2.20')
+
+		expect(
+			extractClientIp(ctx, {
+				trustProxy: { headers: [header], trustedHops: 2 },
+			})
+		).toBe('192.0.2.20')
+	})
+
+	test('rejects a Forwarded header with an unterminated quoted string', () => {
+		const forwarded = 'for=203.0.113.9, for="198.51.100.1, for=192.0.2.5'
+		const ctx = createContext({ forwarded }, '192.0.2.20')
+		const withFallback = createContext(
+			{ forwarded, 'x-forwarded-for': '203.0.113.50, 198.51.100.7' },
+			'192.0.2.20'
+		)
+
+		expect(
+			extractClientIp(ctx, {
+				trustProxy: { headers: ['forwarded'], trustedHops: 2 },
+			})
+		).toBe('192.0.2.20')
+		expect(
+			extractClientIp(withFallback, {
+				trustProxy: {
+					headers: ['forwarded', 'x-forwarded-for'],
+					trustedHops: 2,
+				},
+			})
+		).toBe('203.0.113.50')
+	})
+
+	test('reads proxy headers from Node headers without Fetch headers', () => {
+		const ctx = {
+			env: {
+				incoming: {
+					headers: { 'x-forwarded-for': '203.0.113.10' },
+					socket: { remoteAddress: '198.51.100.20', remotePort: 4321 },
+				},
+			},
+			req: {
+				raw: {
+					get headers(): never {
+						throw new Error('Fetch headers read')
+					},
+				},
+			},
+		} as unknown as Context
+
+		expect(
+			extractClientIp(ctx, { trustProxy: true }, new Request('http://x/'))
+		).toBe('203.0.113.10')
 	})
 })

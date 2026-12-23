@@ -22,13 +22,32 @@ export function getNestHonoRequest(req: Context['req']) {
 }
 
 /**
+ * Characters a `Host` header (`host[:port]`) cannot contain: userinfo, path,
+ * query, or fragment delimiters, whitespace, and list commas. With them,
+ * `new URL()` would read another host (`user@evil.test`) or throw.
+ */
+const INVALID_HOST_REGEX = /[\s#,/?@\\]/
+
+function parseHostname(url: string) {
+	try {
+		return new URL(url).hostname
+	} catch {
+		return
+	}
+}
+
+/**
  * Host name of a request, from the `Host` header or else the request URL.
+ * A malformed `Host` falls back to the request URL's host name, and to `''`
+ * when that cannot be parsed either; it never throws.
  */
 export function getRequestHostname(request: Context['req']) {
 	const host = request.header('host')
-	return host
-		? new URL(`http://${host}`).hostname
-		: new URL(request.url).hostname
+	const hostname =
+		host && !INVALID_HOST_REGEX.test(host)
+			? parseHostname(`http://${host}`)
+			: undefined
+	return hostname ?? parseHostname(request.url) ?? ''
 }
 
 /**

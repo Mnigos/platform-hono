@@ -1,0 +1,21 @@
+---
+"@mnigos/platform-hono": minor
+---
+
+Keep security headers on every reply, merge CORS `Vary`, and contain static files.
+
+- Security hook headers (`useSecurityHeaders()`, `enableCsrfProtection()`) and headers set with `setHeader()`/`appendHeader()` now reach replies that bypass Nest's `reply()`: mounted Hono apps (`ctx.text()`, `ctx.json()`), Hono handlers returning a native `Response`, `Response.redirect()` and `fetch()` responses (copied when their headers are immutable), and the `return503OnClosing` `503`. Headers a reply sets itself win, `Vary` tokens are merged, and cookies are added to the reply's own, also when `ctx.header()` ran or `ctx.res` was read before a raw Hono handler or `hono.onError` returned a native `Response` (Hono's `res` setter would drop or overwrite them). A hook that rejects the request leaves its headers in Hono's store, so a raw `hono.onError` sees them. `ctx.res = undefined` still stores the next response as it is.
+- Headers set through the adapter keep their order with `ctx.header()`: a handler's `ctx.header()` overrides an earlier `@Header()`, and `removeHeader()` from a security hook only removes what was set before it. Plain JSON and string replies with security hooks are still built directly, and several `Set-Cookie` values (with `Expires=`) stay separate headers.
+- Nest exceptions (400, 404, 500, …) no longer log "Content-Type doesn't match Reply body" or create Hono's response to check the type. The warning, and the switch to `application/json`, now only happen for an explicit non-JSON `Content-Type`, decided by the reply's status (then an earlier `status()`, then the body's `statusCode`), so a custom error body without `statusCode` is covered too.
+- CORS keeps `Vary` tokens already on the response (preflights no longer overwrite `Vary: Accept-Encoding`), lists each token once, and adds `Vary: Origin` whenever the allowed origin depends on the request, also when an origin callback or delegate denies it. A constant `origin: false` adds nothing. A continued preflight (`preflightContinue`) keeps `Origin` and `Access-Control-Request-Headers` in `Vary` when the next handler sets its own.
+- `useStaticAssets()` checks each file before serving it: a path, directory index file, or precompressed `.br`/`.zst`/`.gz` sidecar that resolves outside the root, also through a symlink, is not served. Every sidecar of an accepted encoding is checked, for the types `serveStatic()` compresses, and `rewriteRequestPath` runs once per request, so the check and the read resolve the same file; an empty `path` uses the request path, as in `serveStatic()`. New `dotfiles` option (`'ignore'` by default, `'deny'` for `403`, `'allow'`) for the request path, a configured `path`, and the `index` file; only a leading `.well-known` segment is exempt.
+- `trustProxy` parses `Forwarded` values as quoted strings (commas and semicolons inside quotes no longer split them) and no longer skips empty hop entries: an empty or malformed entry at the selected hop, or an unterminated quoted `Forwarded` value, rejects the header: the next configured header is tried, then the direct connection. Proxy headers are read from Node's parsed headers.
+- The adapter's `getRequestHostname()` no longer throws for a malformed `Host` and ignores a `Host` with userinfo, a path, a query, a fragment, whitespace, or a comma, using the request URL's host name instead.
+- `requestSizeLimits` and `skipBodyParserFor` are normalized once per configured array instead of on every request (again when the array or one of its paths changes in place), and an unread stream reply that a later reply replaced is cancelled, which removes its client-disconnect listeners.
+
+Behaviour changes:
+
+- Dotfiles are no longer served by `useStaticAssets()` unless `dotfiles: 'allow'` is set (a leading `/.well-known/` excepted, not dotfiles inside it).
+- Headers set with `ctx.header()` before a native `Response` is assigned to `ctx.res` are now defaults: the response's own header of the same name wins, where Hono let the context's overwrite it.
+- A preflight's `Vary` now includes earlier tokens, and dynamic CORS denials carry `Vary: Origin`.
+- With `trustProxy`, `x-forwarded-for: 203.0.113.9, , 10.0.0.1` with `trustedHops: 2` now resolves to the direct connection instead of `203.0.113.9`.
