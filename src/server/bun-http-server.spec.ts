@@ -299,6 +299,21 @@ describe('BunHttpServer request boundary', () => {
 	})
 
 	test.each([
+		['http://x/admin/hello', 'x/admin'],
+		['http://a/?b/hello', 'a?b'],
+		['http://a/#b/hello', 'a#b'],
+		['http://a@b/hello', 'a@b'],
+		['http://a/b/hello', 'a\\b'],
+	])('answers 400 for %j built from the Host %j', (url, host) => {
+		const { handler, serveOptions } = getServeOptions()
+
+		const response = serveOptions.fetch(createRequest(url, host), {})
+
+		expect(response.status).toBe(400)
+		expect(handler).not.toHaveBeenCalled()
+	})
+
+	test.each([
 		'http://999.999.999.999/p',
 		'http://1.2.3.256/p',
 		'http://1.2.3.4.5/p',

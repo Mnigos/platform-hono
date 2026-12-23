@@ -39,6 +39,12 @@ const COMMON_AUTHORITY_REGEX =
 	/^(?:(?:[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.)*[a-z](?:[a-z\d-]{0,61}[a-z\d])?|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))(?::(?:6553[0-5]|655[0-2]\d|65[0-4]\d{2}|6[0-4]\d{3}|[1-5]\d{4}|[1-9]\d{0,3}|0))?$/i
 
 /**
+ * A character that ends a URL authority or starts userinfo. A `Host` header
+ * with one would move part of itself into the path, query, or fragment.
+ */
+const HOST_DELIMITER_REGEX = /[/?#@\\]/
+
+/**
  * Answers a request `Bun.serve` could not give a valid absolute URL, such as
  * one with a malformed `Host` header or an HTTP/1.0 request without one. Bun
  * passes those on with a relative `request.url`, which Hono would route by a
@@ -90,6 +96,11 @@ export function hasValidHttpUrl(request: Request) {
 	if (url.startsWith('http://')) schemeEnd = 7
 	else if (url.startsWith('https://')) schemeEnd = 8
 	else return false
+	// Bun 1.3 builds the URL from the raw `Host` header, so `Host: x/admin`
+	// turns `GET /hello` into `http://x/admin/hello`. Newer Bun passes such a
+	// request on with a relative URL, which the check above already rejects.
+	const host = request.headers.get('host')
+	if (host !== null && HOST_DELIMITER_REGEX.test(host)) return false
 	if (COMMON_AUTHORITY_REGEX.test(getUrlAuthority(url, schemeEnd))) return true
 	return URL.canParse(url)
 }
