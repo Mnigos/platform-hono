@@ -234,21 +234,22 @@ function writeEmpty(
 /**
  * Extends a writer to replies without a body and to header pairs, each
  * only when it was found to write those like the installed
- * `@hono/node-server`.
+ * `@hono/node-server`. Header pairs are written by `writePairs`, since
+ * 2.1.2+ leaves `Content-Length` to Node.js only for plain header objects.
  */
 function extendWriter(
 	write: CachedResponseWriter,
 	writesEmpty: boolean,
-	writesPairs: boolean
+	writePairs?: CachedResponseWriter
 ): CachedResponseWriter {
 	return (outgoing, cache) => {
 		const [status, body, headers] = cache
 		if (Array.isArray(headers)) {
-			if (!writesPairs) return false
+			if (!writePairs) return false
 			const converted = toOutgoingHeaders(headers, body !== null)
 			if (body === null)
 				return writesEmpty && writeEmpty(outgoing, status, converted)
-			return write(outgoing, [status, body, converted])
+			return writePairs(outgoing, [status, body, converted])
 		}
 		if (body === null)
 			return writesEmpty && writeEmpty(outgoing, status, headers)
@@ -321,7 +322,8 @@ let cachedResponseWriter: CachedResponseWriter | null | undefined
  * The writer for the installed `@hono/node-server`: the base writer whose
  * output matches it on string responses, extended to bodiless replies and
  * header pairs where those match too, each checked on its own so a mismatch
- * there only leaves those replies to `@hono/node-server`.
+ * there only leaves those replies to `@hono/node-server`. Header pairs try
+ * the base writer first, then the explicit `Content-Length` one.
  */
 function pickResponseWriter(responseCacheKey: symbol) {
 	const write = [writeWithNodeLength, writeWithContentLength].find(writer =>
@@ -329,16 +331,22 @@ function pickResponseWriter(responseCacheKey: symbol) {
 	)
 	if (!write) return null
 	const writesEmpty = writesLikeNodeServer(
-		extendWriter(write, true, false),
+		extendWriter(write, true),
 		responseCacheKey,
 		EMPTY_PROBE_RESPONSES
 	)
-	const writesPairs = writesLikeNodeServer(
-		extendWriter(write, writesEmpty, true),
-		responseCacheKey,
-		PAIR_PROBE_RESPONSES.filter(({ body }) => writesEmpty || body !== null)
+	const pairProbes = PAIR_PROBE_RESPONSES.filter(
+		({ body }) => writesEmpty || body !== null
 	)
-	return extendWriter(write, writesEmpty, writesPairs)
+	const writePairs = [...new Set([write, writeWithContentLength])].find(
+		writer =>
+			writesLikeNodeServer(
+				extendWriter(write, writesEmpty, writer),
+				responseCacheKey,
+				pairProbes
+			)
+	)
+	return extendWriter(write, writesEmpty, writePairs)
 }
 
 /**
