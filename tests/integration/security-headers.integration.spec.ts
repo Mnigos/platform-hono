@@ -10,6 +10,7 @@ import {
 	Res,
 } from '@nestjs/common'
 import { NestFactory } from '@nestjs/core'
+import { RouterResponseController } from '@nestjs/core/router/router-response-controller'
 import { type Context, Hono } from 'hono'
 import { HonoAdapter } from '../../src'
 
@@ -22,6 +23,14 @@ const EXPIRES_COOKIES = [
 	'a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/',
 	'b=2; Expires=Thu, 22 Oct 2026 07:28:00 GMT; Path=/',
 ]
+
+// Nest 12 sends a returned `Response` through its `stream()`, which copies
+// the response's headers with `setHeader()`, so they replace the ones set
+// before (its `Vary` wins). Nest 11 hands it to `reply()`, where the adapter
+// merges the context's `Vary` tokens into it.
+const nestStreamsWebResponses =
+	typeof (RouterResponseController.prototype as { stream?: unknown }).stream ===
+	'function'
 
 let currentAdapter: HonoAdapter | undefined
 
@@ -186,7 +195,9 @@ describe('security headers over HTTP', () => {
 			'early=1; Path=/',
 			'own=1; Path=/',
 		])
-		expect(response.headers.get('vary')).toBe('Origin, Accept-Encoding')
+		expect(response.headers.get('vary')).toBe(
+			nestStreamsWebResponses ? 'Accept-Encoding' : 'Origin, Accept-Encoding'
+		)
 		await expect(response.text()).resolves.toBe('foreign')
 	})
 
