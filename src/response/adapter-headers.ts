@@ -2,10 +2,11 @@ import type { Context } from 'hono'
 import {
 	type AdapterHeader,
 	getBufferedHeader,
+	getContextTracking,
 	getUntouchedTracking,
 	takeAdapterHeaders,
 } from './context-tracking'
-import { applyBufferedDefaults, copyResponse } from './vary'
+import { applyBufferedDefaults, copyResponse, restoreVary } from './vary'
 
 /**
  * Applies headers the adapter buffered while the context stayed untouched to
@@ -38,12 +39,18 @@ export function applyAdapterHeaders(
  * Puts the headers still buffered on the context onto the response it holds,
  * for a reply that bypassed the adapter's `reply()` (a Hono handler or
  * mounted app, the shutdown `503`, a native `Response` from middleware). Runs
- * once: the buffer is cleared.
+ * once: the buffer is cleared. The `Vary` tokens static CORS requires are
+ * added back when the buffer moved into Hono's store before the reply, where
+ * a later `ctx.header('Vary')` may have replaced them.
  */
 export function flushAdapterHeaders(ctx: Context) {
-	if (!ctx.finalized) return
+	const tracking = getContextTracking(ctx)
+	if (!(ctx.finalized && (tracking?.adapterHeaders || tracking?.varyDrained)))
+		return
 	const buffered = takeAdapterHeaders(ctx)
 	if (buffered) applyAdapterHeaders(ctx, ctx.res, buffered)
+	if (tracking.varyDrained && tracking.requiredVary)
+		restoreVary(ctx, tracking.requiredVary)
 }
 
 /**

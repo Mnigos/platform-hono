@@ -8,7 +8,7 @@ import {
 } from '@nestjs/common'
 import { AbstractHttpAdapter } from '@nestjs/core'
 import { type Context, Hono } from 'hono'
-import { createCorsMiddleware, type NestCorsOptions } from './helpers/cors'
+import type { NestCorsOptions } from './helpers/cors'
 import {
 	installNest12Members,
 	type Nest12ApplicationOptions,
@@ -25,19 +25,20 @@ import {
 	registerStaticAssets,
 	type StaticAssetsOptions,
 } from './helpers/static-assets'
+import { registerCors } from './helpers/static-cors'
 import type { HonoAdapterOptions } from './options'
-import { BodyLayer } from './request/body-limit-middleware'
+import type { BodyLayer } from './request/body-limit-middleware'
 import { getNestRequest } from './request/nest-request'
 import { ParserRegistry } from './request/parser-registry'
-import { createRequestLayer } from './request/request-layer'
+import type { RequestLayerControls } from './request/request-layer'
 import { getRequestState } from './request/request-state'
 import { getReplyContentType } from './response/adapter-headers'
 import { bufferAdapterHeader } from './response/context-tracking'
-import { type RouteArguments, RouteRegistry } from './routing/route-registry'
-import { type BunFastPath, createBunFastPath } from './server/bun-fast-path'
+import type { RouteArguments, RouteRegistry } from './routing/route-registry'
+import { installAdapterLayers } from './server/adapter-layers'
+import type { BunFastPath } from './server/bun-fast-path'
 import { createServer, type HonoHttpServer } from './server/create-server'
-import type { FastPathOptions } from './server/fast-routes'
-import { createNodeFastPath, type NodeFastPath } from './server/node-fast-path'
+import type { NodeFastPath } from './server/node-fast-path'
 
 type VersionValue = Parameters<AbstractHttpAdapter['applyVersionFilter']>[1]
 
@@ -50,6 +51,8 @@ export class HonoAdapter extends AbstractHttpAdapter<
 	Context
 > {
 	private readonly adapterOptions: HonoAdapterOptions
+	/** Static CORS and the shutdown check, run by the request layer. */
+	private readonly controls: RequestLayerControls = {}
 	private readonly logger = new Logger('HonoAdapter')
 	private forceCloseConnections = false
 	private isShuttingDown = false
@@ -63,28 +66,16 @@ export class HonoAdapter extends AbstractHttpAdapter<
 		super(new Hono())
 		this.adapterOptions = options
 		this.parsers = new ParserRegistry(this.logger)
-		const bodyLayer = new BodyLayer({
+		const layers = installAdapterLayers({
 			adapterOptions: options,
-			parsers: this.parsers,
-		})
-		this.bodyLayer = bodyLayer
-		this.routes = new RouteRegistry(this.hono, options, bodyLayer)
-		const requestLayer = createRequestLayer(options, this.securityHooks)
-		// The body layer comes right after the request layer, before anything
-		// registered later (useBodyParser() limits, mounted Hono apps, Nest
-		// middleware), so body limits hold from the start.
-		this.hono.use(requestLayer)
-		this.hono.use(bodyLayer.handler)
-		const fastPathOptions: FastPathOptions = {
-			adapterOptions: options,
-			bodyLayer,
+			controls: this.controls,
 			hono: this.hono,
-			requestLayer,
-			routes: this.routes,
+			parsers: this.parsers,
 			securityHooks: this.securityHooks,
-		}
-		this.fastPath =
-			createNodeFastPath(fastPathOptions) ?? createBunFastPath(fastPathOptions)
+		})
+		this.bodyLayer = layers.bodyLayer
+		this.fastPath = layers.fastPath
+		this.routes = layers.routes
 	}
 
 	get hono() {
@@ -278,8 +269,9 @@ export class HonoAdapter extends AbstractHttpAdapter<
 		return getRequestPathWithSearch(request)
 	}
 
+	/** Static options run in the request layer (see `registerCors`). */
 	enableCors(options: NestCorsOptions = {}) {
-		this.hono.use(createCorsMiddleware(options))
+		registerCors(this.hono, this.controls, options)
 	}
 
 	useBodyParser(
@@ -302,10 +294,10 @@ export class HonoAdapter extends AbstractHttpAdapter<
 
 	initHttpServer(options: NestApplicationOptions) {
 		this.forceCloseConnections = options.forceCloseConnections ?? false
-		// The body layer answers 503 itself, before the body limits and before
-		// any middleware or Hono app mounted ahead of initHttpServer().
+		// The request layer answers 503, after the security hooks and static
+		// CORS, before body limits and anything registered later.
 		if ((options as Nest12ApplicationOptions).return503OnClosing)
-			this.bodyLayer.isShuttingDown = () => this.isShuttingDown
+			this.controls.isShuttingDown = () => this.isShuttingDown
 		// Middleware registered before initHttpServer() (after the request and
 		// body layers) may rewrite a request, such as its Content-Type, before
 		// the default parsers read it, so they then run in a layer after it.

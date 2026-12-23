@@ -4,6 +4,7 @@ import type { HonoAdapterOptions } from '../options'
 import type { ContextTracking } from '../response/context-tracking'
 import type { SseBridge } from '../response/sse-bridge'
 import {
+	getNodeBindings,
 	getRequestHeader,
 	type NodeIncoming,
 	readRequestHeader,
@@ -48,7 +49,8 @@ export interface RequestState extends ContextTracking {
 	 */
 	limitCheckedRaw?: Request
 	method: string
-	on: (event: string, listener: Listener) => unknown
+	/** `req.on()`, created on first use (see `getRequestOn`). */
+	on?: RequestOn
 	options: HonoAdapterOptions
 	pathname: string
 	pendingRawRequest?: () => Request
@@ -60,11 +62,16 @@ export interface RequestState extends ContextTracking {
 	sseWaiter?: (response: Response) => void
 }
 
+type RequestOn = (event: string, listener: Listener) => unknown
+
 export const REQUEST_STATE = Symbol('platformHonoRequestState')
+/** Marks a request prototype that carries the `on` and `socket` bridges. */
+const BRIDGED_REQUEST = Symbol('platformHonoBridgedRequest')
 
 export interface StateCarrier {
 	on?: unknown
 	socket?: unknown
+	[BRIDGED_REQUEST]?: true
 	[REQUEST_STATE]: RequestState
 }
 
@@ -90,6 +97,73 @@ export function defineValue(target: object, name: string, value: unknown) {
 		writable: true,
 	})
 }
+
+function requestOn(state: RequestState, event: string, listener: Listener) {
+	const { ctx } = state
+	const req = getNestHonoRequest(ctx.req)
+	const { incoming, outgoing } = getNodeBindings(ctx)
+	if (event !== 'close') return incoming ? incoming.on(event, listener) : req
+
+	const socket = getSocketBridge(state)?.socket
+	const signal = state.rawRequest.signal
+	const sseStream = state.sse?.stream
+	let called = false
+	const cleanup = () => {
+		signal.removeEventListener('abort', invokeListener)
+		socket?.removeListener('close', invokeListener)
+		sseStream?.removeListener('close', invokeListener)
+		outgoing?.removeListener('close', invokeListener)
+	}
+	const invokeListener = (...args: unknown[]) => {
+		if (called) return
+		called = true
+		cleanup()
+		listener(...args)
+	}
+	if (signal.aborted) queueMicrotask(invokeListener)
+	else {
+		signal.addEventListener('abort', invokeListener, { once: true })
+		socket?.once('close', invokeListener)
+		sseStream?.once('close', invokeListener)
+		outgoing?.once('close', invokeListener)
+	}
+	return req
+}
+
+/**
+ * The `req.on()` of a request. Per-request closures are returned from
+ * functions instead of being assigned to a property where they are created:
+ * V8 allocates a function literal assigned straight to a property in old
+ * space, and such a closure keeps the whole request alive past young GCs
+ * (with NestJS 12 on Node.js the server then spent most of its time in full
+ * GCs).
+ */
+function createRequestOn(state: RequestState) {
+	const on: RequestOn = (event, listener) => requestOn(state, event, listener)
+	return on
+}
+
+/** `req.on()` of a request, created on first use. */
+export function getRequestOn(state: RequestState) {
+	state.on ??= createRequestOn(state)
+	return state.on
+}
+
+/**
+ * `req.on` of the adapter-owned request prototypes: the request's `req.on()`,
+ * created when first read, so a request that never reads it allocates none.
+ */
+export const ON_ACCESSOR = {
+	configurable: true,
+	enumerable: true,
+	get(this: Partial<StateCarrier>) {
+		const state = this[REQUEST_STATE]
+		return state && getRequestOn(state)
+	},
+	set(this: StateCarrier, value: unknown) {
+		defineValue(this, 'on', value)
+	},
+} as const satisfies PropertyDescriptor
 
 const LAZY_RAW_ACCESSOR = {
 	configurable: true,
@@ -209,9 +283,24 @@ function attachRawRequest(
 ) {
 	state.attachedRaw = rawRequest
 	rawRequest[REQUEST_STATE] = state
-	rawRequest.on = state.on
+	if (rawRequest[BRIDGED_REQUEST]) return
+	rawRequest.on = getRequestOn(state)
 	if (state.incoming?.socket && !rawRequest.socket)
 		Object.defineProperty(rawRequest, 'socket', SOCKET_ACCESSOR)
+}
+
+/**
+ * A prototype for the raw requests the Node.js fast path creates, in front of
+ * `@hono/node-server`'s: it carries the `req.on()` and lazy `req.socket`
+ * bridges other raw requests get as own properties when attached, so
+ * attaching one only stores the state.
+ */
+export function createBridgedRequestPrototype(requestPrototype: object) {
+	return Object.create(requestPrototype, {
+		[BRIDGED_REQUEST]: { value: true },
+		on: ON_ACCESSOR,
+		socket: SOCKET_ACCESSOR,
+	}) as object
 }
 
 /**

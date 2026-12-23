@@ -147,9 +147,7 @@ describe('cached Node response writer', () => {
 	test.each([
 		{ name: 'Buffer body', body: Buffer.from('body'), headers: undefined },
 		{ name: 'stream body', body: new ReadableStream(), headers: undefined },
-		{ name: 'null body', body: null, headers: undefined },
 		{ name: 'Headers instance', body: 'body', headers: new Headers() },
-		{ name: 'header tuples', body: 'body', headers: [['x-test', 'value']] },
 		{ name: 'null headers', body: 'body', headers: null },
 		{
 			name: 'header object with null prototype',
@@ -167,6 +165,69 @@ describe('cached Node response writer', () => {
 		expect(endSpy).not.toHaveBeenCalled()
 		expect(bytes(outgoing)).toBe('')
 		expect(outgoing.headersSent).toBe(false)
+	})
+
+	test.each<{
+		body: string | null
+		headers?: Record<string, string> | [string, string][]
+		name: string
+		status?: number
+	}>([
+		{ name: 'an empty 204', body: null, status: 204 },
+		{ name: 'an empty 200', body: null, status: 200 },
+		{
+			name: 'an empty 204 with headers',
+			body: null,
+			headers: { 'access-control-allow-origin': '*', vary: 'Origin' },
+			status: 204,
+		},
+		{
+			name: 'header pairs with cookies',
+			body: 'body',
+			headers: [
+				['set-cookie', 'a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT'],
+				['x-test', 'one'],
+				['set-cookie', 'b=2'],
+				['x-test', 'two'],
+			],
+		},
+		{
+			name: 'empty header pairs',
+			body: null,
+			headers: [
+				['set-cookie', 'a=1'],
+				['set-cookie', 'b=2'],
+			],
+			status: 204,
+		},
+	])('writes $name with the same bytes as node-server', async ({
+		body,
+		headers,
+		status,
+	}) => {
+		const { cacheKey, writer } = supportedWriter()
+		const LightweightResponse = getLightweightResponse()
+		const makeResponse = () =>
+			new LightweightResponse(body, {
+				headers: (Array.isArray(headers)
+					? headers.map(([name, value]) => [name, value])
+					: headers && { ...headers }) as ResponseInit['headers'],
+				status,
+			}) as Response & Record<symbol, ResponseCache>
+		const expected = outgoingResponse()
+		const actual = outgoingResponse()
+		const cache = makeResponse()[cacheKey]
+		if (!cache) throw new Error('Lightweight response cache missing')
+		await getRequestListener(() => makeResponse(), {
+			overrideGlobalObjects: false,
+		})(
+			{ headers: { host: 'localhost' }, method: 'GET', url: '/' } as never,
+			expected
+		)
+
+		expect(writer(actual, cache)).toBe(true)
+		expect(bytes(actual)).toBe(bytes(expected))
+		expect(actual.writableEnded).toBe(true)
 	})
 
 	test('caches a successful compatibility probe', () => {

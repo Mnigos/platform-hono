@@ -87,3 +87,22 @@ export function copyResponse(response: Response, headers: Headers) {
 		statusText: response.statusText,
 	})
 }
+
+/**
+ * Adds `Vary` tokens a later handler may have dropped back to the context's
+ * final response, keeping its own tokens first. The response is copied, not
+ * changed in place, since it may be shared between requests.
+ */
+export function restoreVary(
+	ctx: { res: Response | undefined },
+	required: string
+) {
+	const response = ctx.res as Response
+	const current = response.headers.get('vary')
+	const merged = mergeVary(current, required)
+	if (merged === current) return
+	const headers = new Headers(response.headers)
+	headers.set('vary', merged)
+	ctx.res = undefined
+	ctx.res = copyResponse(response, headers)
+}

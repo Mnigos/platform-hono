@@ -9,6 +9,8 @@ import { getLightweightResponse } from './node-response'
  */
 export interface NodeServerInternals {
 	abortRequest: symbol
+	/** Where the request keeps its Fetch `Headers` once they are created. */
+	headersKey: symbol
 	incomingKey: symbol
 	methodKey: symbol
 	requestPrototype: object
@@ -20,6 +22,7 @@ type InternalRequest = Request & Record<symbol, unknown>
 
 interface ProbeIncoming {
 	errored?: Error
+	rawHeaders?: string[]
 	socket?: { encrypted: boolean }
 }
 
@@ -151,6 +154,25 @@ function buildsRequestsLikeFastPath(internals: NodeServerInternals) {
 	})
 }
 
+/**
+ * The key a request keeps its Fetch `Headers` under: absent until
+ * `request.headers` is read, then holding the same instance.
+ */
+function findHeadersKey() {
+	const request = runProbe('localhost', '/', {
+		rawHeaders: ['Host', 'localhost'],
+	}).request
+	if (!request || findSymbol(request, 'headersKey')) return
+	const headers = request.headers
+	const headersKey = findSymbol(request, 'headersKey')
+	if (
+		headersKey &&
+		request[headersKey] === headers &&
+		headers.get('host') === 'localhost'
+	)
+		return headersKey
+}
+
 function captureInternals() {
 	const request = runProbe('localhost', '/').request
 	if (!request) return
@@ -163,10 +185,21 @@ function captureInternals() {
 		new (getLightweightResponse())('probe'),
 		'cache'
 	)
-	if (!(incomingKey && methodKey && urlKey && abortRequest && responseCacheKey))
+	const headersKey = findHeadersKey()
+	if (
+		!(
+			incomingKey &&
+			methodKey &&
+			urlKey &&
+			abortRequest &&
+			responseCacheKey &&
+			headersKey
+		)
+	)
 		return
 	const internals = {
 		abortRequest,
+		headersKey,
 		incomingKey,
 		methodKey,
 		requestPrototype,
@@ -197,4 +230,17 @@ export function getNodeServerInternals() {
 		}
 	}
 	return internals ?? undefined
+}
+
+/**
+ * Whether a request's Fetch `Headers` may differ from Node's raw headers:
+ * they were created (and so may have been edited in place), or the
+ * `@hono/node-server` internals are unknown.
+ */
+export function hasFetchHeaders(request: Request) {
+	const headersKey = getNodeServerInternals()?.headersKey
+	return (
+		headersKey === undefined ||
+		(request as InternalRequest)[headersKey] !== undefined
+	)
 }

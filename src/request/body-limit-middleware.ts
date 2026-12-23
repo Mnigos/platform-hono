@@ -2,7 +2,6 @@ import { BadRequestException } from '@nestjs/common'
 import type { Context, MiddlewareHandler } from 'hono'
 import { enforceRequestBodyLimit } from '../helpers/body-limit'
 import { parseRequestBody } from '../helpers/body-parser'
-import { createShutdownResponse } from '../helpers/nest-12'
 import { getRequestSizeLimit } from '../helpers/path-matching'
 import { getNestHonoRequest } from '../helpers/request'
 import type { HonoAdapterOptions } from '../options'
@@ -32,8 +31,8 @@ const bodyLimitLayers = new WeakSet<Function>()
 /**
  * Whether a Hono handler is one of the adapter's body layers
  * (`BodyLayer.handler`, or the layer `createParseLayer()` returns). For a
- * `GET` request without a body they only pass on to `next()`, except during
- * a `return503OnClosing` shutdown, when the fast paths are off.
+ * request without body headers or a `Content-Type` they only pass on to
+ * `next()`.
  */
 export function isBodyLimitLayer(handler: unknown) {
 	return typeof handler === 'function' && bodyLimitLayers.has(handler)
@@ -41,19 +40,13 @@ export function isBodyLimitLayer(handler: unknown) {
 
 /**
  * The adapter's second Hono layer, registered when the adapter is created so
- * every later middleware, route, and mounted Hono app runs behind it. During
- * a `return503OnClosing` shutdown it answers `503` before anything else. It
+ * every later middleware, route, and mounted Hono app runs behind it. It
  * rejects a duplicated `Content-Type`, enforces the body limits, and runs the
  * body parser registered for the request's `Content-Type`, if any. Route
  * layers call `prepare()` when middleware replaced `ctx.req.raw` since.
  */
 export class BodyLayer {
 	readonly handler: MiddlewareHandler
-	/**
-	 * Set for `return503OnClosing`: while it returns `true`, this layer
-	 * answers `503` with `Connection: close` without reading the body.
-	 */
-	isShuttingDown?: () => boolean
 	private readonly adapterOptions: HonoAdapterOptions
 	/**
 	 * Whether the default parsers run in a later layer (`createParseLayer()`),
@@ -66,8 +59,6 @@ export class BodyLayer {
 		this.adapterOptions = adapterOptions
 		this.parsers = parsers
 		const handler: MiddlewareHandler = (ctx, next) => {
-			if (this.isShuttingDown?.())
-				return Promise.resolve(createShutdownResponse())
 			const state = getRequestState(ctx, adapterOptions)
 			syncRawRequest(state)
 			const pending = this.process(ctx, state, this.defersLateParsers)

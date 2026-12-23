@@ -7,7 +7,7 @@ import type {
 import type { Context } from 'hono'
 import { cors } from 'hono/cors'
 import { getNestRequest } from '../request/nest-request'
-import { copyResponse, mergeVary } from '../response/vary'
+import { mergeVary, restoreVary } from '../response/vary'
 
 export type NestCorsOptions = Exclude<
 	NestApplicationOptions['cors'],
@@ -15,7 +15,7 @@ export type NestCorsOptions = Exclude<
 >
 type StaticOrigin = Exclude<CorsOptions['origin'], CustomOrigin>
 
-function normalizeCorsList(value?: string | string[]) {
+export function normalizeCorsList(value?: string | string[]) {
 	if (!value) return
 	return Array.isArray(value)
 		? value
@@ -115,22 +115,6 @@ function varyOrigin(isDynamic: boolean, origin: StaticOrigin | undefined) {
 function setVary(ctx: Context, ...values: (string | null | undefined)[]) {
 	const vary = mergeVary(...values)
 	if (vary) ctx.header('Vary', vary)
-}
-
-/**
- * Adds `Vary` tokens a handler after the middleware may have dropped to the
- * final response, keeping its own tokens first. The response is copied, not
- * changed in place, since it may be shared between requests.
- */
-function restoreVary(ctx: Context, required: string) {
-	const response = ctx.res
-	const current = response.headers.get('vary')
-	const merged = mergeVary(current, required)
-	if (merged === current) return
-	const headers = new Headers(response.headers)
-	headers.set('vary', merged)
-	ctx.res = undefined
-	ctx.res = copyResponse(response, headers)
 }
 
 /**

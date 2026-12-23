@@ -160,10 +160,65 @@ function nodeFixture() {
 		url: '/pending',
 	} as IncomingMessage
 	const outgoing = { on: vi.fn() } as unknown as ServerResponse
-	return { fallbackListener, incoming, listener, outgoing, routeHandler }
+	return {
+		fallbackListener,
+		incoming,
+		listener,
+		outgoing,
+		routeHandler,
+		routes: options.routes,
+	}
 }
 
 describe('Node listener selection', () => {
+	test('consumes a GET with Content-Type, which is never parsed', () => {
+		const { fallbackListener, incoming, listener, outgoing, routeHandler } =
+			nodeFixture()
+		incoming.headers['content-type'] = 'application/json'
+
+		expect(listener(incoming, outgoing)).toBeUndefined()
+		expect(routeHandler).toHaveBeenCalledOnce()
+		expect(fallbackListener).not.toHaveBeenCalled()
+	})
+
+	test.each([
+		'POST',
+		'PUT',
+		'PATCH',
+		'DELETE',
+	])('consumes a bodyless %s without Content-Type', method => {
+		const { fallbackListener, incoming, listener, outgoing, routes } =
+			nodeFixture()
+		const handler = vi.fn(() => new Promise<Response>(() => undefined))
+		routes.register('all', '/bodyless', handler)
+		Object.assign(incoming, { method, url: '/bodyless' })
+
+		expect(listener(incoming, outgoing)).toBeUndefined()
+		expect(handler).toHaveBeenCalledOnce()
+		expect(fallbackListener).not.toHaveBeenCalled()
+	})
+
+	test.each([
+		['Content-Type', { 'content-type': 'application/json' }],
+		['zero Content-Length', { 'content-length': '0' }],
+		['Content-Length', { 'content-length': '2' }],
+		['Transfer-Encoding', { 'transfer-encoding': 'chunked' }],
+	])('passes a POST with %s to the existing listener', (_name, headers) => {
+		const { fallbackListener, incoming, listener, outgoing, routes } =
+			nodeFixture()
+		const handler = vi.fn()
+		routes.register('all', '/bodyless', handler)
+		Object.assign(incoming, {
+			headers: { host: 'localhost', ...headers },
+			method: 'POST',
+			url: '/bodyless',
+		})
+
+		expect(listener(incoming, outgoing)).toBe('fallback')
+		expect(fallbackListener).toHaveBeenCalledOnce()
+		expect(handler).not.toHaveBeenCalled()
+	})
+
 	test.each([0, 1])('consumes an eligible HTTP/1.%s GET', minor => {
 		const { fallbackListener, incoming, listener, outgoing, routeHandler } =
 			nodeFixture()
@@ -195,12 +250,6 @@ describe('Node listener selection', () => {
 			name: 'Transfer-Encoding',
 			change: {
 				headers: { host: 'localhost', 'transfer-encoding': 'chunked' },
-			},
-		},
-		{
-			name: 'Content-Type',
-			change: {
-				headers: { host: 'localhost', 'content-type': 'application/json' },
 			},
 		},
 		{ name: 'missing Host', change: { headers: {} } },

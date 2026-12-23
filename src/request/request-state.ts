@@ -3,8 +3,11 @@ import { isAnyPathMatch } from '../helpers/path-matching'
 import { getNestHonoRequest, type NestHonoRequest } from '../helpers/request'
 import type { HonoAdapterOptions } from '../options'
 import { trackContext } from '../response/context-tracking'
-import { getResponseHeaders } from '../response/sse-bridge'
-import { defineOwnAccessors, isAdapterContext } from './request-accessors'
+import {
+	createGetHeaders,
+	defineOwnAccessors,
+	isAdapterContext,
+} from './request-accessors'
 import {
 	getNodeBindings,
 	isTransportFramed,
@@ -12,66 +15,14 @@ import {
 } from './request-headers'
 import {
 	getExistingState,
-	getSocketBridge,
+	getRequestOn,
 	getUrlPathname,
 	isOriginalRequest,
-	type Listener,
 	REQUEST_STATE,
 	type RequestState,
 	type StateCarrier,
 	syncRawRequest,
 } from './request-state-core'
-
-function requestOn(state: RequestState, event: string, listener: Listener) {
-	const { ctx } = state
-	const req = getNestHonoRequest(ctx.req)
-	const { incoming, outgoing } = getNodeBindings(ctx)
-	if (event !== 'close') return incoming ? incoming.on(event, listener) : req
-
-	const socket = getSocketBridge(state)?.socket
-	const signal = state.rawRequest.signal
-	const sseStream = state.sse?.stream
-	let called = false
-	const cleanup = () => {
-		signal.removeEventListener('abort', invokeListener)
-		socket?.removeListener('close', invokeListener)
-		sseStream?.removeListener('close', invokeListener)
-		outgoing?.removeListener('close', invokeListener)
-	}
-	const invokeListener = (...args: unknown[]) => {
-		if (called) return
-		called = true
-		cleanup()
-		listener(...args)
-	}
-	if (signal.aborted) queueMicrotask(invokeListener)
-	else {
-		signal.addEventListener('abort', invokeListener, { once: true })
-		socket?.once('close', invokeListener)
-		sseStream?.once('close', invokeListener)
-		outgoing?.once('close', invokeListener)
-	}
-	return req
-}
-
-/**
- * The `req.on()` of a request. Per-request closures are returned from
- * functions instead of being assigned to a property where they are created:
- * V8 allocates a function literal assigned straight to a property in old
- * space, and such a closure keeps the whole request alive past young GCs
- * (with NestJS 12 on Node.js the server then spent most of its time in full
- * GCs).
- */
-function createRequestOn(state: RequestState) {
-	const on = (event: string, listener: Listener) =>
-		requestOn(state, event, listener)
-	return on
-}
-
-/** `ctx.getHeaders()` of a request (see `createRequestOn`). */
-function createGetHeaders(ctx: Context) {
-	return () => getResponseHeaders(ctx)
-}
 
 /**
  * Request state built by a constructor instead of an object literal. V8 can
@@ -86,7 +37,7 @@ class RequestStateRecord implements RequestState {
 	incoming?: NodeIncoming
 	limitCheckedRaw?: Request
 	method: string
-	on: RequestState['on']
+	on?: RequestState['on']
 	options: HonoAdapterOptions
 	pathname: string
 	rawRequest: Request
@@ -98,7 +49,6 @@ class RequestStateRecord implements RequestState {
 		this.incoming = getNodeBindings(ctx).incoming
 		this.limitCheckedRaw = rawRequest
 		this.method = rawRequest.method
-		this.on = createRequestOn(this)
 		this.options = options
 		this.pathname = getUrlPathname(rawRequest.url)
 		this.rawRequest = rawRequest
@@ -119,14 +69,18 @@ export function getRequestState(ctx: Context, options: HonoAdapterOptions) {
 
 	const state: RequestState = new RequestStateRecord(ctx, options)
 	req[REQUEST_STATE] = state
-	if (!isAdapterContext(ctx)) defineOwnAccessors(ctx, req, state)
+	// Adapter-owned contexts inherit these fields, `getHeaders()` and `on`
+	// included, from their prototypes.
+	const ownsFields = !isAdapterContext(ctx)
+	if (ownsFields) defineOwnAccessors(ctx, req, state)
 	else if (state.incoming && !options.trustProxy)
 		state.ip = state.incoming.socket?.remoteAddress || null
 	trackContext(ctx, state)
-	;(ctx as Context & { getHeaders?: unknown }).getHeaders =
-		createGetHeaders(ctx)
+	if (ownsFields)
+		(ctx as Context & { getHeaders?: unknown }).getHeaders =
+			createGetHeaders(ctx)
 	req.baseUrl = state.pathname
-	req.on = state.on
+	if (ownsFields) req.on = getRequestOn(state)
 	syncRawRequest(state)
 	return state
 }
