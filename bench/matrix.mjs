@@ -160,14 +160,17 @@ const formatLatency = (label, value) =>
 
 async function measure(options, durationMs) {
 	const threads = Math.max(1, Math.min(options.threads, options.connections))
-	const { results, startedAt } = await runWorkers(threads, index => ({
-		...options.load,
-		connections:
-			Math.floor(options.connections / threads) +
-			(index < options.connections % threads ? 1 : 0),
+	const { results, startedAt, endTime } = await runWorkers(
+		threads,
 		durationMs,
-	}))
-	const seconds = (performance.now() - startedAt) / 1000
+		index => ({
+			...options.load,
+			connections:
+				Math.floor(options.connections / threads) +
+				(index < options.connections % threads ? 1 : 0),
+		})
+	)
+	const seconds = (endTime - startedAt) / 1000
 	const histogram = new Uint32Array(BUCKETS + 1)
 	let count = 0
 	let errors = 0

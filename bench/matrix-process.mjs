@@ -92,9 +92,9 @@ export function startServer(target, adapter, scenario, port) {
 	return server
 }
 
-// Starts one load worker. `ready` resolves once it has loaded, `start()` begins
-// its load, and `result` resolves with what it reports. Both reject when the
-// worker throws or exits before reporting.
+// Starts one load worker. `ready` resolves once it has loaded, `start(endTime)`
+// begins its load, and `result` resolves with what it reports. Both reject when
+// the worker throws or exits before reporting.
 function startWorker(workerData) {
 	const worker = new Worker(LOAD_FILE, { workerData })
 	workers.add(worker)
@@ -120,23 +120,30 @@ function startWorker(workerData) {
 	// leftover rejections from being reported as unhandled.
 	ready.catch(() => undefined)
 	result.catch(() => undefined)
-	return { ready, result, start: () => worker.postMessage('start') }
+	return {
+		ready,
+		result,
+		start: endTime => worker.postMessage({ endTime }),
+	}
 }
 
-// Runs `threads` workers together: waits until every one has loaded, then
-// starts them at once, so worker startup is not part of the measured time.
-// Resolves with their results and the time they were started. If one fails,
-// the others are terminated.
-export async function runWorkers(threads, dataFor) {
+// Runs `threads` workers over one shared window: waits until every one has
+// loaded, then starts them at once with the same end time, so neither worker
+// startup nor draining after the end is part of the measured time. Resolves
+// with their results and the window's bounds, in ms since the Unix epoch
+// because each thread's `performance.now()` can have its own origin. If one
+// fails, the others are terminated.
+export async function runWorkers(threads, durationMs, dataFor) {
 	const started = Array.from({ length: threads }, (_, index) =>
 		startWorker(dataFor(index))
 	)
 	try {
 		await Promise.all(started.map(worker => worker.ready))
-		const startedAt = performance.now()
-		for (const worker of started) worker.start()
+		const startedAt = performance.timeOrigin + performance.now()
+		const endTime = startedAt + durationMs
+		for (const worker of started) worker.start(endTime)
 		const results = await Promise.all(started.map(worker => worker.result))
-		return { results, startedAt }
+		return { results, startedAt, endTime }
 	} catch (error) {
 		await terminateWorkers()
 		throw error

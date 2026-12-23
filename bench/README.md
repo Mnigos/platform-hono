@@ -22,9 +22,11 @@ against numbers from other hardware. It is not part of `prepublish:check`.
 its own Bun or Node.js process, checks one response's status and body, then
 loads it from worker threads (`bench/matrix-load.mjs`) in a separate process over raw keep-alive
 HTTP/1.1 (warmup, then repeated runs). It prints median req/s, p95 and p99
-latency, and the server's RSS after the runs. Percentiles count only responses
-that arrived: `n/a` (`null` in JSON) when none did, `>1000` past the 1 s
-histogram. A request that gets no complete response within 2 s, or whose
+latency, and the server's RSS after the runs. All load workers share one time
+window per run, and req/s and percentiles count only responses completed inside
+it: `n/a` (`null` in JSON) when none were, `>1000` past the 1 s histogram.
+Requests still in flight at the end get up to 1 s to finish and count only if
+they fail. A request that gets no complete response within 2 s, or whose
 connection drops mid-response, counts as one error; sockets the server closes
 with `Connection: close` reconnect.
 
