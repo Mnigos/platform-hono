@@ -22,6 +22,8 @@ type InternalRequest = Request & Record<symbol, unknown>
 
 interface ProbeIncoming {
 	errored?: Error
+	method?: string
+	rawBody?: Buffer
 	rawHeaders?: string[]
 	socket?: { encrypted: boolean }
 }
@@ -230,6 +232,77 @@ export function getNodeServerInternals() {
 		}
 	}
 	return internals ?? undefined
+}
+
+/**
+ * The keys a `@hono/node-server` request sets once its Fetch request is
+ * created (`requestCache`) or its body was read directly
+ * (`bodyConsumedDirectly`), found by doing both on synthetic requests.
+ */
+interface BodyStateKeys {
+	bodyConsumedKey: symbol
+	requestCacheKey: symbol
+}
+
+function captureBodyStateKeys(incomingKey: symbol) {
+	const cached = runProbe('localhost', '/', {
+		rawHeaders: ['Host', 'localhost'],
+	}).request
+	const consumed = runProbe('localhost', '/', {
+		method: 'POST',
+		rawBody: Buffer.alloc(0),
+		rawHeaders: ['Host', 'localhost'],
+	}).request
+	if (!(cached && consumed && cached[incomingKey])) return
+	// Reading `body` creates the Fetch request.
+	Reflect.get(cached, 'body')
+	consumed.text().catch(noop)
+	const requestCacheKey = findSymbol(cached, 'requestCache')
+	const bodyConsumedKey = findSymbol(consumed, 'bodyConsumedDirectly')
+	if (requestCacheKey && bodyConsumedKey)
+		return { bodyConsumedKey, requestCacheKey }
+}
+
+let bodyStateKeys: BodyStateKeys | null | undefined
+
+function getBodyStateKeys(incomingKey: symbol) {
+	if (bodyStateKeys === undefined) {
+		try {
+			bodyStateKeys = captureBodyStateKeys(incomingKey) ?? null
+		} catch {
+			bodyStateKeys = null
+		}
+	}
+	return bodyStateKeys ?? undefined
+}
+
+/**
+ * Whether `request` is a `@hono/node-server` request (or a fast path one) of
+ * exactly `incoming`, whose Fetch request was never created and whose body
+ * was never read through it. Only then does nothing but `incoming` own the
+ * body, so it can be read from `incoming` itself. `false` when the
+ * `@hono/node-server` internals are unknown.
+ */
+export function ownsUnreadIncoming(request: Request, incoming: object) {
+	const internals = getNodeServerInternals()
+	if (!internals) return false
+	const target = request as InternalRequest
+	if (target[internals.incomingKey] !== incoming) return false
+	const keys = getBodyStateKeys(internals.incomingKey)
+	return (
+		keys !== undefined &&
+		target[keys.requestCacheKey] === undefined &&
+		target[keys.bodyConsumedKey] === undefined
+	)
+}
+
+/** Whether `request` is a `@hono/node-server` request of exactly `incoming`. */
+export function ownsIncoming(request: Request, incoming: object) {
+	const incomingKey = getNodeServerInternals()?.incomingKey
+	return (
+		incomingKey !== undefined &&
+		(request as InternalRequest)[incomingKey] === incoming
+	)
 }
 
 /**

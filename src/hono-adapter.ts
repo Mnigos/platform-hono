@@ -31,6 +31,11 @@ import type { BodyLayer } from './request/body-limit-middleware'
 import { getNestRequest } from './request/nest-request'
 import { ParserRegistry } from './request/parser-registry'
 import type { RequestLayerControls } from './request/request-layer'
+import {
+	getCurrentRequestMethod,
+	getCurrentRequestUrl,
+	readCurrentRequestHeader,
+} from './request/request-metadata'
 import { getRequestState } from './request/request-state'
 import { getReplyContentType } from './response/adapter-headers'
 import { bufferAdapterHeader } from './response/context-tracking'
@@ -255,18 +260,25 @@ export class HonoAdapter extends AbstractHttpAdapter<
 		ctx.res.headers.append(name, value)
 	}
 
+	/**
+	 * Request metadata Nest reads (host filters, middleware exclusions, the
+	 * not-found handler), read without creating a lazy `ctx.req.raw`.
+	 */
 	getRequestHostname(requestOrContext: Context['req'] | Context) {
-		return getRequestHostname(
+		const request =
 			'req' in requestOrContext ? requestOrContext.req : requestOrContext
+		return getRequestHostname(
+			readCurrentRequestHeader(request, 'host'),
+			getCurrentRequestUrl(request)
 		)
 	}
 
 	getRequestMethod(request: Context['req']) {
-		return request.method
+		return getCurrentRequestMethod(request)
 	}
 
 	getRequestUrl(request: Context['req']) {
-		return getRequestPathWithSearch(request)
+		return getRequestPathWithSearch(getCurrentRequestUrl(request))
 	}
 
 	/** Static options run in the request layer (see `registerCors`). */

@@ -1,4 +1,4 @@
-import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { IncomingMessage } from 'node:http'
 import { PayloadTooLargeException } from '@nestjs/common'
 import type { Context } from 'hono'
 import {
@@ -6,15 +6,34 @@ import {
 	type HonoAdapterOptions,
 	type RequestSizeLimit,
 } from '../options'
+import { readRequestHeader } from '../request/request-headers'
 import { hasTrustedFraming } from '../request/request-state'
-import { getCurrentRequestHeader } from '../request/request-state-core'
+import {
+	getCurrentRequestHeader,
+	getExistingState,
+	isOriginalRequest,
+	replaceRawRequest,
+} from '../request/request-state-core'
+import { ownsIncoming, ownsUnreadIncoming } from '../server/node-internals'
+import {
+	type CollectedBody,
+	concatChunks,
+	drainIncoming,
+	type NodeRequestEnvironment,
+	readIncomingBody,
+	readStreamBody,
+	rejectIncomingBody,
+} from './body-reading'
 import {
 	createMultipartLimitScanner,
 	type MultipartLimitScanner,
 } from './multipart-limits'
+import { createUnreadRequest } from './unread-request'
 
 const BODY_LIMIT_REGEX = /^\s*(\d*\.?\d+)\s*(b|kb|mb|gb|tb|pb)?\s*$/i
 const DECIMAL_DIGITS_REGEX = /^\d+$/
+/** Methods `@hono/node-server` gives no Fetch body, whatever the client sent. */
+const BODYLESS_NODE_METHODS = new Set(['GET', 'HEAD', 'TRACE'])
 
 /**
  * Enforces body limits independently from body parsing. The adapter should call
@@ -45,7 +64,7 @@ export function enforceRequestBodyLimit(
 			getCurrentRequestHeader(ctx, 'content-length')
 		)
 		if (contentLength !== undefined && contentLength > Number.MAX_SAFE_INTEGER)
-			return rejectDeclaredLength(ctx, 'Payload too large')
+			return rejectDeclaredLength(ctx, 'Payload too large', contentLength)
 		return
 	}
 
@@ -67,27 +86,23 @@ function getParserLimitMessage(ctx: Context, maxSize: number) {
 	return `Body size exceeded: ${maxSize} bytes. Size: ${getCurrentRequestHeader(ctx, 'content-length') ?? 'unknown'} bytes. Method: ${ctx.req.method}. Path: ${ctx.req.path}`
 }
 
-interface NodeRequestEnvironment {
-	incoming?: IncomingMessage
-	outgoing?: ServerResponse
-}
-
 function enforceRawBodyLimit(
 	ctx: Context,
 	maxBytes: number,
 	errorMessage: string,
 	multipartScanner?: MultipartLimitScanner
 ) {
+	const trustedFraming = hasTrustedFraming(ctx)
 	const contentLength = parseContentLength(
-		getCurrentRequestHeader(ctx, 'content-length')
+		getFramingHeader(ctx, 'content-length', trustedFraming)
 	)
 	if (contentLength !== undefined) {
 		if (contentLength > maxBytes || contentLength > Number.MAX_SAFE_INTEGER)
-			return rejectDeclaredLength(ctx, errorMessage)
+			return rejectDeclaredLength(ctx, errorMessage, contentLength)
 		if (
 			!multipartScanner &&
-			getCurrentRequestHeader(ctx, 'transfer-encoding') === undefined &&
-			hasTrustedFraming(ctx)
+			trustedFraming &&
+			getFramingHeader(ctx, 'transfer-encoding', trustedFraming) === undefined
 		)
 			return
 	}
@@ -95,30 +110,86 @@ function enforceRawBodyLimit(
 	return readBodyWithinLimit(ctx, maxBytes, errorMessage, multipartScanner)
 }
 
-async function rejectDeclaredLength(ctx: Context, errorMessage: string) {
-	const rawRequest = ctx.req.raw
-	if (rawRequest.body) await rawRequest.body.cancel().catch(() => undefined)
-	else discardIncoming(ctx.env as NodeRequestEnvironment | undefined)
+/**
+ * A header that frames the body (`Content-Length`, `Transfer-Encoding`). Over
+ * trusted HTTP/1.x framing on Node.js it is read from Node's parsed headers,
+ * the ones the transport framed the body by: middleware can edit the Fetch
+ * headers in place (`ctx.req.raw.headers.set('content-length', '1')`), but
+ * the socket still carries the body the client sent. Other requests are
+ * framed by their own Fetch headers.
+ */
+function getFramingHeader(ctx: Context, name: string, trustedFraming: boolean) {
+	const state = trustedFraming ? getExistingState(ctx) : undefined
+	if (state?.incoming)
+		return readRequestHeader(state.rawRequest, state.incoming, name)
+	return getCurrentRequestHeader(ctx, name)
+}
+
+/**
+ * Refuses a body by its declared `Content-Length`, unread. An unchanged
+ * `@hono/node-server` request is refused on Node's `IncomingMessage`
+ * (`Connection: close` over HTTP/1.x, see `rejectIncomingBody`), without
+ * creating the Fetch body stream only to cancel it; other requests cancel
+ * their Fetch body.
+ */
+async function rejectDeclaredLength(
+	ctx: Context,
+	errorMessage: string,
+	contentLength: number
+) {
+	const env = ctx.env as NodeRequestEnvironment | undefined
+	const incoming = env?.incoming
+	const state = getExistingState(ctx)
+	if (
+		incoming &&
+		state &&
+		isOriginalRequest(state) &&
+		ownsIncoming(state.rawRequest, incoming)
+	)
+		rejectIncomingBody({ ...env, incoming }, contentLength)
+	else if (!state?.pendingRawRequest) {
+		const body = ctx.req.raw.body
+		if (body) await body.cancel().catch(() => undefined)
+		else if (incoming) rejectIncomingBody({ ...env, incoming }, contentLength)
+	}
 	throw new PayloadTooLargeException(errorMessage)
 }
 
 /**
- * Stops reading a Node.js request body that is rejected unread, and destroys
- * the request once the response is sent. Destroying it at once would reset
- * the connection before the client receives the `413`.
+ * Whether the body can be read from Node's `IncomingMessage` itself: the
+ * request is still the `@hono/node-server` request of exactly this
+ * `incoming`, whose Fetch request was never created and whose body nothing
+ * read, and its method has a Fetch body there. That skips the Fetch request
+ * and web stream `@hono/node-server` would build to read it, which still owns
+ * the response and the connection. Every other body is read from its Fetch
+ * stream: a native or wrapped request has a body of its own, an
+ * `incoming.rawBody` (set by a framework in front) is the body
+ * `@hono/node-server` serves, and a stream with an encoding set, already
+ * read, errored, or aborted is left to `@hono/node-server`, which recovers a
+ * body an aborted client sent in full.
  */
-function discardIncoming(env: NodeRequestEnvironment | undefined) {
-	const incoming = env?.incoming
-	if (!incoming) return
-	incoming.pause()
-	const outgoing = env.outgoing
-	if (!outgoing || outgoing.writableFinished || outgoing.destroyed) {
-		incoming.destroy()
-		return
-	}
-	const destroy = () => incoming.destroy()
-	outgoing.once('finish', destroy)
-	outgoing.once('close', destroy)
+function canReadIncoming(
+	ctx: Context,
+	rawRequest: Request,
+	incoming: IncomingMessage | undefined
+): incoming is IncomingMessage {
+	const state = getExistingState(ctx)
+	return (
+		incoming !== undefined &&
+		state !== undefined &&
+		rawRequest === state.rawRequest &&
+		!BODYLESS_NODE_METHODS.has(rawRequest.method) &&
+		!(
+			'rawBody' in incoming &&
+			(incoming as { rawBody?: unknown }).rawBody instanceof Buffer
+		) &&
+		incoming.readableEncoding === null &&
+		!incoming.readableDidRead &&
+		!incoming.readableAborted &&
+		!incoming.errored &&
+		!incoming.destroyed &&
+		ownsUnreadIncoming(rawRequest, incoming)
+	)
 }
 
 async function readBodyWithinLimit(
@@ -129,8 +200,19 @@ async function readBodyWithinLimit(
 ) {
 	const rawRequest = ctx.req.raw
 	const env = ctx.env as NodeRequestEnvironment | undefined
-	if (!rawRequest.body) {
-		if (env?.incoming)
+	const incoming = env?.incoming
+	const limit = { errorMessage, maxBytes, multipartScanner }
+	let body: CollectedBody
+	if (canReadIncoming(ctx, rawRequest, incoming))
+		body = await readIncomingBody(
+			env as NodeRequestEnvironment,
+			incoming,
+			limit
+		)
+	else if (rawRequest.body)
+		body = await readStreamBody(rawRequest.body, env, limit)
+	else {
+		if (incoming)
 			await enforceIncomingBodyLimit(
 				env as NodeRequestEnvironment & { incoming: IncomingMessage },
 				maxBytes,
@@ -139,41 +221,12 @@ async function readBodyWithinLimit(
 		return
 	}
 
-	const reader = rawRequest.body.getReader()
-	const chunks: Uint8Array[] = []
-	let size = 0
-
-	for (;;) {
-		const { done, value } = await reader.read()
-		if (done) break
-
-		size += value.byteLength
-		if (size > maxBytes) {
-			await reader.cancel().catch(() => undefined)
-			throw new PayloadTooLargeException(errorMessage)
-		}
-		try {
-			multipartScanner?.write(value)
-		} catch (error) {
-			await reader.cancel().catch(() => undefined)
-			throw error
-		}
-
-		chunks.push(value)
-	}
-
-	ctx.req.raw = new Request(rawRequest.url, {
-		body: new ReadableStream({
-			start(controller) {
-				for (const chunk of chunks) controller.enqueue(chunk)
-				controller.close()
-			},
-		}),
-		duplex: 'half',
-		headers: rawRequest.headers,
-		method: rawRequest.method,
-		signal: rawRequest.signal,
-	} as RequestInit & { duplex: 'half' })
+	// The body is read once: the parser reads these bytes, and `ctx.req.raw`
+	// becomes an unread copy of them when something reads it.
+	const bytes = concatChunks(body.chunks, body.size)
+	const state = getExistingState(ctx)
+	if (state) state.bufferedBody = bytes
+	replaceRawRequest(ctx, () => createUnreadRequest(rawRequest, bytes))
 }
 
 async function enforceIncomingBodyLimit(
@@ -188,7 +241,7 @@ async function enforceIncomingBodyLimit(
 		contentLength !== undefined &&
 		(contentLength > maxBytes || contentLength > Number.MAX_SAFE_INTEGER)
 	) {
-		discardIncoming(env)
+		rejectIncomingBody(env, contentLength)
 		throw new PayloadTooLargeException(errorMessage)
 	}
 	// Only HTTP/1.x proves a missing body by its headers: an HTTP/2 stream can
@@ -202,15 +255,16 @@ async function enforceIncomingBodyLimit(
 
 	let size = 0
 	// Leaving the loop must not destroy the request: that would reset the
-	// connection before the client receives the `413`.
+	// connection before the client receives the `413`. The rest is drained
+	// once the iterator let go of the stream.
 	for await (const chunk of incoming.iterator({ destroyOnReturn: false })) {
 		size +=
 			typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.byteLength
-		if (size <= maxBytes) continue
-
-		discardIncoming(env)
-		throw new PayloadTooLargeException(errorMessage)
+		if (size > maxBytes) break
 	}
+	if (size <= maxBytes) return
+	drainIncoming(env)
+	throw new PayloadTooLargeException(errorMessage)
 }
 
 /**

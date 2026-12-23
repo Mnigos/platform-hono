@@ -7,6 +7,11 @@ import type {
 import type { Context } from 'hono'
 import { cors } from 'hono/cors'
 import { getNestRequest } from '../request/nest-request'
+import {
+	getCurrentRequestMethod,
+	guardRequestMetadata,
+	readContextRequestHeader,
+} from '../request/request-metadata'
 import { mergeVary, restoreVary } from '../response/vary'
 
 export type NestCorsOptions = Exclude<
@@ -174,42 +179,68 @@ function createPreflightResponse(
  * `Vary` is merged here: tokens already on the response (such as
  * `Accept-Encoding`) are kept, each token appears once, also on a continued
  * preflight (see `continuePreflight`).
+ *
+ * The delegate, the origin callback, and Hono's `cors()` read `ctx.req`,
+ * which would create a lazy body copy: the request metadata is guarded while
+ * they run, and unguarded before the next handler runs and on every exit, so
+ * later middleware sees `ctx.req` as it was. A `header()` wrapper earlier
+ * middleware defined on `ctx.req` is not guarded: the delegate and the
+ * origin read go through it, at the cost of creating the lazy copy.
  */
 export function createCorsMiddleware(options: NestCorsOptions = {}) {
 	const isDynamic = isOriginDynamic(options)
 	return async (ctx: Context, next: () => Promise<void>) => {
-		const resolvedOptions =
-			typeof options === 'function'
-				? await resolveCorsOptions(options, getNestRequest(ctx.req))
-				: options
-		const origin = await resolveCorsOrigin(
-			resolvedOptions.origin,
-			ctx.req.header('origin')
-		)
-		const vary = varyOrigin(isDynamic, origin) ? 'Origin' : undefined
-		if (origin === false) {
-			await next()
-			if (vary) setVary(ctx, ctx.res.headers.get('vary'), vary)
-			return
+		const restore = guardRequestMetadata(ctx)
+		if (!restore) return handleCors(ctx, next, options, isDynamic)
+		const unguardedNext = () => {
+			restore()
+			return next()
 		}
-		const corsMiddleware = cors(normalizeCorsOptions(resolvedOptions, origin))
-		if (ctx.req.method !== 'OPTIONS') {
-			await corsMiddleware(ctx, next)
-			if (vary) setVary(ctx, ctx.res.headers.get('vary'), vary)
-			return
+		try {
+			return await handleCors(ctx, unguardedNext, options, isDynamic)
+		} finally {
+			restore()
 		}
-
-		const earlierVary = ctx.res.headers.get('vary')
-		if (resolvedOptions.preflightContinue)
-			return continuePreflight(ctx, next, corsMiddleware, earlierVary, vary)
-		const response = await corsMiddleware(ctx, next)
-		if (!(response instanceof Response)) return response
-		return createPreflightResponse(
-			ctx,
-			response,
-			resolvedOptions,
-			earlierVary,
-			vary
-		)
 	}
+}
+
+async function handleCors(
+	ctx: Context,
+	next: () => Promise<void>,
+	options: NestCorsOptions,
+	isDynamic: boolean
+) {
+	const resolvedOptions =
+		typeof options === 'function'
+			? await resolveCorsOptions(options, getNestRequest(ctx.req))
+			: options
+	const origin = await resolveCorsOrigin(
+		resolvedOptions.origin,
+		readContextRequestHeader(ctx, 'origin')
+	)
+	const vary = varyOrigin(isDynamic, origin) ? 'Origin' : undefined
+	if (origin === false) {
+		await next()
+		if (vary) setVary(ctx, ctx.res.headers.get('vary'), vary)
+		return
+	}
+	const corsMiddleware = cors(normalizeCorsOptions(resolvedOptions, origin))
+	if (getCurrentRequestMethod(ctx.req) !== 'OPTIONS') {
+		await corsMiddleware(ctx, next)
+		if (vary) setVary(ctx, ctx.res.headers.get('vary'), vary)
+		return
+	}
+
+	const earlierVary = ctx.res.headers.get('vary')
+	if (resolvedOptions.preflightContinue)
+		return continuePreflight(ctx, next, corsMiddleware, earlierVary, vary)
+	const response = await corsMiddleware(ctx, next)
+	if (!(response instanceof Response)) return response
+	return createPreflightResponse(
+		ctx,
+		response,
+		resolvedOptions,
+		earlierVary,
+		vary
+	)
 }

@@ -74,10 +74,12 @@ function createNodeEnv(
 		incoming: Object.assign(new EventEmitter(), {
 			destroy: vi.fn(),
 			headers,
+			pause: vi.fn(),
+			resume: vi.fn(),
 			httpVersionMajor,
 			rawHeaders,
 		}),
-		outgoing: new EventEmitter(),
+		outgoing: Object.assign(new EventEmitter(), { setHeader: vi.fn() }),
 	}
 }
 
