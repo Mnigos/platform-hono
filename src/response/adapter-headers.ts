@@ -40,17 +40,16 @@ export function applyAdapterHeaders(
  * for a reply that bypassed the adapter's `reply()` (a Hono handler or
  * mounted app, the shutdown `503`, a native `Response` from middleware). Runs
  * once: the buffer is cleared. The `Vary` tokens static CORS requires are
- * added back when the buffer moved into Hono's store before the reply, where
- * a later `ctx.header('Vary')` may have replaced them.
+ * added back if a later `ctx.header('Vary')` or a replaced response dropped
+ * them, also after a reply took the buffer.
  */
 export function flushAdapterHeaders(ctx: Context) {
 	const tracking = getContextTracking(ctx)
-	if (!(ctx.finalized && (tracking?.adapterHeaders || tracking?.varyDrained)))
+	if (!(ctx.finalized && (tracking?.adapterHeaders || tracking?.requiredVary)))
 		return
 	const buffered = takeAdapterHeaders(ctx)
 	if (buffered) applyAdapterHeaders(ctx, ctx.res, buffered)
-	if (tracking.varyDrained && tracking.requiredVary)
-		restoreVary(ctx, tracking.requiredVary)
+	if (tracking.requiredVary && ctx.res) restoreVary(ctx, tracking.requiredVary)
 }
 
 /**

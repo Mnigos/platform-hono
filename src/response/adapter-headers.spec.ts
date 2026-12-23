@@ -495,6 +495,63 @@ describe('adapter header buffer', () => {
 	})
 })
 
+describe('Vary required by static CORS', () => {
+	const NODE_ENV = {
+		incoming: {
+			headers: { origin: 'https://example.com' },
+			httpVersionMajor: 1,
+			socket: new EventEmitter(),
+		},
+	}
+
+	test.each([
+		['a native', undefined],
+		['a Node.js', NODE_ENV],
+	])('survives ctx.header() after %s direct reply took the buffer', async (_kind, env) => {
+		const adapter = new HonoAdapter()
+		adapter.enableCors({ origin: 'https://example.com' })
+		adapter.get('/late-vary', (_req, ctx) => {
+			adapter.reply(ctx, { ok: true })
+			ctx.header('Vary', 'Accept-Encoding')
+		})
+
+		const response = await adapter.hono.request(
+			'/late-vary',
+			{ headers: { origin: 'https://example.com' } },
+			env
+		)
+
+		expect(response.headers.get('vary')).toBe('Accept-Encoding, Origin')
+		expect(response.headers.get('access-control-allow-origin')).toBe(
+			'https://example.com'
+		)
+		await expect(response.json()).resolves.toEqual({ ok: true })
+	})
+
+	test.each([
+		['one cookie', ['a=1']],
+		['several cookies', ['a=1', 'b=2']],
+	])('leaves the headers of a Node.js direct reply with %s unconverted', async (_kind, cookies) => {
+		const adapter = new HonoAdapter()
+		adapter.enableCors({ origin: 'https://example.com' })
+		adapter.get('/direct', (_req, ctx) => {
+			for (const cookie of cookies)
+				adapter.appendHeader(ctx, 'set-cookie', cookie)
+			adapter.reply(ctx, { ok: true })
+		})
+
+		const response = await adapter.hono.request('/direct', undefined, NODE_ENV)
+		const cacheKey = Object.getOwnPropertySymbols(response).find(
+			symbol => symbol.description === 'cache'
+		) as symbol
+		const cache = (response as Response & Record<symbol, unknown[]>)[cacheKey]
+
+		expect(cache).toBeDefined()
+		expect(cache?.[2]).not.toBeInstanceOf(Headers)
+		expect(response.headers.get('vary')).toBe('Origin')
+	})
+})
+
 describe('reply() for error bodies', () => {
 	test.each([
 		400, 401, 403, 404, 413, 500,

@@ -234,13 +234,15 @@ export function getNodeServerInternals() {
 
 /**
  * Whether a request's Fetch `Headers` may differ from Node's raw headers:
- * they were created (and so may have been edited in place), or the
- * `@hono/node-server` internals are unknown.
+ * they were created (and so may have been edited in place), the request is
+ * not `@hono/node-server`'s (a native `Request` passed to `hono.fetch()` with
+ * Node bindings), or the `@hono/node-server` internals are unknown.
  */
 export function hasFetchHeaders(request: Request) {
-	const headersKey = getNodeServerInternals()?.headersKey
+	const internals = getNodeServerInternals()
 	return (
-		headersKey === undefined ||
-		(request as InternalRequest)[headersKey] !== undefined
+		internals === undefined ||
+		!Object.prototype.isPrototypeOf.call(internals.requestPrototype, request) ||
+		(request as InternalRequest)[internals.headersKey] !== undefined
 	)
 }

@@ -1,3 +1,5 @@
+import { getUnconvertedHeader } from '../server/node-response'
+
 /**
  * Merges `Vary` values into one, keeping each token once (compared without
  * case) in first-seen order. `*` absorbs every other token.
@@ -91,13 +93,17 @@ export function copyResponse(response: Response, headers: Headers) {
 /**
  * Adds `Vary` tokens a later handler may have dropped back to the context's
  * final response, keeping its own tokens first. The response is copied, not
- * changed in place, since it may be shared between requests.
+ * changed in place, since it may be shared between requests. A lightweight
+ * response that already has them is not converted to `Headers`, which would
+ * keep the Node.js fast path from writing it directly.
  */
 export function restoreVary(
 	ctx: { res: Response | undefined },
 	required: string
 ) {
 	const response = ctx.res as Response
+	const unconverted = getUnconvertedHeader(response, 'vary')
+	if (unconverted && mergeVary(unconverted, required) === unconverted) return
 	const current = response.headers.get('vary')
 	const merged = mergeVary(current, required)
 	if (merged === current) return

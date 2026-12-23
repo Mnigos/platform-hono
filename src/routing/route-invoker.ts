@@ -139,9 +139,9 @@ export interface RouteHandlerOptions {
 	 * ran, before the handler reads it.
 	 */
 	bodyLayer?: BodyLayer
-	/** `false` when the route path has no params, so `req.params` is `{}`. */
-	hasParams?: boolean
 	optionalParameterSuffixes?: OptionalParameterSuffix[]
+	/** The route's only path when it has no params (see `setRouteParams`). */
+	parameterlessPath?: string
 	routeHandler: RequestHandler
 	waitForNext?: boolean
 }
@@ -208,7 +208,7 @@ function startRoute(
 		state,
 		options.optionalParameterSuffixes ?? NO_SUFFIXES,
 		isLastLayer,
-		options.hasParams
+		options.parameterlessPath
 	)
 	let settled = false
 	let streaming = false

@@ -166,6 +166,11 @@ answered before any middleware runs, and the fast paths stay on. An origin
 callback or options delegate runs as middleware at the point `enableCors()` is
 called, which keeps the fast paths off.
 
+Only the first `enableCors()` call can use that first layer. A later call, also
+one with static options (for example after a dynamic one), runs as middleware at
+the point it is called. It cannot add CORS headers to responses the first layer
+has already returned, including the `return503OnClosing` `503`.
+
 ## Static Assets
 
 `app.useStaticAssets()` serves files with `@hono/node-server`'s
