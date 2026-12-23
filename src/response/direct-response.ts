@@ -90,12 +90,11 @@ export function buildDirectResponse(
 	const status = tracking.statusCode ?? 200
 	const buffered = tracking.adapterHeaders
 	if (buffered) {
-		// Serialized first: a serialization error keeps the buffer for the
-		// error reply.
-		const payload = isJson ? JSON.stringify(body) : (body as string)
-		tracking.adapterHeaders = undefined
-		return new ResponseClass(
-			payload,
+		// The buffer is cleared only once the reply exists: a serialization
+		// error or a status the Response rejects (a body with 204) keeps it
+		// for the error reply.
+		const response = new ResponseClass(
+			isJson ? JSON.stringify(body) : (body as string),
 			new DirectResponseInit(
 				status,
 				createDirectHeaders(
@@ -104,6 +103,8 @@ export function buildDirectResponse(
 				)
 			)
 		)
+		tracking.adapterHeaders = undefined
+		return response
 	}
 	if (!isJson)
 		return new ResponseClass(body as string, new DirectResponseInit(status))

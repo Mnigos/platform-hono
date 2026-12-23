@@ -298,3 +298,36 @@ describe.each(
 		}
 	})
 })
+
+describe('static assets with an empty root', () => {
+	let assets: Awaited<ReturnType<typeof createAssets>>
+	let workingDirectory: string
+
+	beforeAll(async () => {
+		assets = await createAssets()
+		workingDirectory = process.cwd()
+		process.chdir(assets.root)
+	})
+
+	afterAll(async () => {
+		process.chdir(workingDirectory)
+		await rm(assets.directory, { force: true, recursive: true })
+	})
+
+	test('serves a file of the working directory and keeps symlinks inside it', async () => {
+		const app = await startApp(new HonoAdapter(), {}, nestApp => {
+			nestApp.useStaticAssets('/asset', { path: 'asset.txt', root: '' })
+			nestApp.useStaticAssets('/linked', { path: 'linked.txt', root: '' })
+		})
+		try {
+			const asset = await get(app.baseUrl, '/asset')
+			const linked = await get(app.baseUrl, '/linked')
+
+			expect(asset).toMatchObject({ body: 'public asset', status: 200 })
+			expect(linked.status).toBe(404)
+			expect(linked.body).not.toContain(SECRET)
+		} finally {
+			await app.close()
+		}
+	})
+})
