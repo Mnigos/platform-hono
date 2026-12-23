@@ -1,6 +1,14 @@
+import { EventEmitter } from 'node:events'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { getRequestListener } from '@hono/node-server'
-import { createAbortOnClose, getNodeServerInternals } from './node-internals'
+import { getNestHonoRequest } from '../helpers/request'
+import { HonoAdapter } from '../hono-adapter'
+import { createBridgedRequestPrototype } from '../request/request-state-core'
+import {
+	createAbortOnClose,
+	getNodeServerInternals,
+	hasFetchHeaders,
+} from './node-internals'
 
 function captureRequest() {
 	let captured: Request | undefined
@@ -82,5 +90,58 @@ describe('Node request abort on close', () => {
 		expect(request.signal.aborted).toBe(reason !== undefined)
 		expect(request.signal.reason).toBe(reason)
 		expect(abortListener).toHaveBeenCalledTimes(reason === undefined ? 0 : 1)
+	})
+})
+
+describe('hasFetchHeaders', () => {
+	test('is false for node-server and bridged requests until their headers exist', () => {
+		const internals = getNodeServerInternals()
+		if (!internals) throw new Error('Supported node-server must pass its probe')
+		const request = captureRequest()
+		const bridged = Object.create(
+			createBridgedRequestPrototype(internals.requestPrototype)
+		) as Request
+
+		for (const candidate of [request, bridged]) {
+			expect(
+				Object.prototype.isPrototypeOf.call(
+					internals.requestPrototype,
+					candidate
+				)
+			).toBe(true)
+			expect(hasFetchHeaders(candidate)).toBe(false)
+		}
+	})
+
+	test('is true for a native request', () => {
+		expect(hasFetchHeaders(new Request('http://localhost/'))).toBe(true)
+	})
+
+	test('shows edited headers of a native Request passed to hono.fetch with Node bindings', async () => {
+		const adapter = new HonoAdapter()
+		adapter.get('/headers', (req, ctx) =>
+			ctx.json(getNestHonoRequest(req).headers)
+		)
+		const request = new Request('http://localhost/headers', {
+			headers: { 'x-token': 'original' },
+		})
+		request.headers.set('x-token', 'edited')
+		request.headers.set('x-added', 'yes')
+
+		const response = await adapter.hono.fetch(request, {
+			incoming: {
+				headers: { 'x-token': 'original' },
+				httpVersionMajor: 1,
+				rawHeaders: ['X-Token', 'original'],
+				socket: new EventEmitter(),
+			},
+			outgoing: new EventEmitter(),
+		})
+
+		expect(response.status).toBe(200)
+		await expect(response.json()).resolves.toEqual({
+			'x-added': 'yes',
+			'x-token': 'edited',
+		})
 	})
 })

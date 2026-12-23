@@ -1,5 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { RequestMethod } from '@nestjs/common'
+import { Hono } from 'hono'
+import { HonoRequest } from 'hono/request'
 import { getNestHonoRequest } from '../helpers/request'
 import { HonoAdapter } from '../hono-adapter'
 import { getRequestState } from './request-state'
@@ -104,5 +106,84 @@ describe('request state caching', () => {
 		expect((await pending).status).toBe(200)
 		expect(observed).toEqual(new Array(14).fill(true))
 		expect(globalThis.Response).toBe(nativeResponse)
+	})
+})
+
+describe('req.params of routes without params', () => {
+	afterEach(() => {
+		vi.restoreAllMocks()
+	})
+
+	test('contains the params of a parent mount prefix in routes and Nest middleware', async () => {
+		const adapter = new HonoAdapter()
+		const seen: unknown[] = []
+		const register = await adapter.createMiddlewareFactory(RequestMethod.GET)
+		register('/items', (req: unknown, _res: unknown, next: () => void) => {
+			seen.push({ ...(req as { params: object }).params })
+			next()
+		})
+		adapter.get('/items', (req, ctx) =>
+			ctx.json(getNestHonoRequest(req).params)
+		)
+		adapter.get('/plain', (req, ctx) =>
+			ctx.json(getNestHonoRequest(req).params)
+		)
+		const parent = new Hono()
+		parent.route('/:tenant', adapter.hono)
+
+		const items = await parent.request('/acme/items')
+		const plain = await parent.request('/acme/plain')
+
+		await expect(items.json()).resolves.toEqual({ tenant: 'acme' })
+		await expect(plain.json()).resolves.toEqual({ tenant: 'acme' })
+		expect(seen).toEqual([{ tenant: 'acme' }])
+	})
+
+	test('contains the mount prefix params in adapter.use() middleware', async () => {
+		const adapter = new HonoAdapter()
+		const seen: unknown[] = []
+		adapter.use(async (req, ctx, next) => {
+			seen.push({ ...getNestHonoRequest(req).params })
+			await next()
+			return ctx.res
+		})
+		adapter.get('/items', (_req, ctx) => ctx.text('ok'))
+		const parent = new Hono()
+		parent.route('/:tenant', adapter.hono)
+
+		await parent.request('/acme/items')
+
+		expect(seen).toEqual([{ tenant: 'acme' }])
+	})
+
+	test('contains the mount prefix param when the request equals another optional path', async () => {
+		const adapter = new HonoAdapter()
+		adapter.get('{/a}/b', (req, ctx) =>
+			ctx.json(getNestHonoRequest(req).params)
+		)
+		const parent = new Hono()
+		parent.route('/:tenant', adapter.hono)
+
+		const response = await parent.request('/a/b')
+
+		await expect(response.json()).resolves.toEqual({ tenant: 'a' })
+	})
+
+	test('stays empty without asking Hono when the app is not mounted', async () => {
+		const paramSpy = vi.spyOn(HonoRequest.prototype, 'param')
+		const adapter = new HonoAdapter()
+		const register = await adapter.createMiddlewareFactory(RequestMethod.GET)
+		register('/items', (_req: unknown, _res: unknown, next: () => void) =>
+			next()
+		)
+		adapter.get('/plain', (req, ctx) =>
+			ctx.json(getNestHonoRequest(req).params)
+		)
+		adapter.get('/items', (_req, ctx) => ctx.text('ok'))
+
+		const plain = await adapter.hono.request('/plain')
+
+		await expect(plain.json()).resolves.toEqual({})
+		expect(paramSpy).not.toHaveBeenCalled()
 	})
 })
