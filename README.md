@@ -159,6 +159,18 @@ per-request options delegate, or any origin other than `*`) carry
 `Vary: Origin`, also when the origin is denied. `Vary` tokens already on the
 response, such as `Accept-Encoding`, are kept.
 
+Static options (an options object without an origin callback) run in the
+adapter's first layer, ahead of all middleware, so early responses such as
+`413` or the `return503OnClosing` `503` carry the CORS headers, preflights are
+answered before any middleware runs, and the fast paths stay on. An origin
+callback or options delegate runs as middleware at the point `enableCors()` is
+called, which keeps the fast paths off.
+
+Only the first `enableCors()` call can use that first layer. A later call, also
+one with static options (for example after a dynamic one), runs as middleware at
+the point it is called. It cannot add CORS headers to responses the first layer
+has already returned, including the `return503OnClosing` `503`.
+
 ## Static Assets
 
 `app.useStaticAssets()` serves files with `@hono/node-server`'s
@@ -396,12 +408,13 @@ export class WebhookController {
 
 Adapter-provided request fields include `body`, `rawBody`, `params`, `query`,
 `headers`, `ip`, and `baseUrl`. `req.headers`, and `req.ip` on Bun or with `trustProxy`,
-are computed on first read. On `GET` requests the fast path serves (Nest routes
-without Nest middleware, CORS, static assets, or other Hono middleware in front
-of them), `req.headers`, `req.ip`, `req.socket` (Node.js), `ctx.raw`, and
-`ctx.res` come from an adapter-owned prototype instead of own properties: they
-read the same, but `Object.keys()`, object spread, and `JSON.stringify()` do not
-list them. After a body is parsed, `req.raw` is an unread copy
+are computed on first read. On requests the fast path serves (`GET`, and
+`POST`, `PUT`, `PATCH`, `DELETE` or `QUERY` without a body or `Content-Type`, to
+Nest routes without Nest middleware, dynamic CORS, static assets, or other Hono
+middleware in front of them), `req.headers`, `req.ip`, `req.on`, `req.socket`
+(Node.js), `ctx.raw`, `ctx.res`, and `ctx.getHeaders()` come from an
+adapter-owned prototype instead of own properties: they read the same, but
+`Object.keys()`, object spread, and `JSON.stringify()` do not list them. After a body is parsed, `req.raw` is an unread copy
 of the request, created on first access, so consumers such as oRPC can still
 read the body.
 

@@ -26,6 +26,35 @@ export function getLightweightResponse() {
 	return lightweightResponse
 }
 
+let responseCacheKey: symbol | undefined
+
+function getResponseCacheKey(ResponseClass: ResponseConstructor) {
+	responseCacheKey ??= Object.getOwnPropertySymbols(
+		new ResponseClass('probe')
+	).find(symbol => symbol.description === 'cache')
+	return responseCacheKey
+}
+
+/**
+ * A header (`name` in lowercase) of a lightweight response whose init headers
+ * are still a plain object or pairs, read without converting them to
+ * `Headers`. `undefined` for any other response or when the header is not
+ * found there.
+ */
+export function getUnconvertedHeader(response: Response, name: string) {
+	if (!lightweightResponse) return
+	const cacheKey = getResponseCacheKey(lightweightResponse)
+	if (!cacheKey) return
+	const headers = (response as Response & Record<symbol, unknown[]>)[
+		cacheKey
+	]?.[2]
+	if (!headers || headers instanceof Headers) return
+	const value = Array.isArray(headers)
+		? (headers as [string, string][]).find(([key]) => key === name)?.[1]
+		: (headers as Record<string, unknown>)[name]
+	return typeof value === 'string' ? value : undefined
+}
+
 /**
  * Runs `build` with the lightweight `Response` as the global constructor, so
  * Hono's `ctx.body()`/`ctx.newResponse()` create responses the Node.js server

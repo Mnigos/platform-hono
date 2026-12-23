@@ -1,7 +1,7 @@
 import type { Context } from 'hono'
 import {
-	bufferAdapterHeader,
 	drainAdapterHeaders,
+	writeAdapterHeader,
 } from '../response/context-tracking'
 
 /**
@@ -27,22 +27,14 @@ export interface Nest12ApplicationOptions {
 }
 
 /**
- * Writes a security hook header: buffered while the context is untouched (see
- * `bufferAdapterHeader`), so a plain reply can still be built directly,
- * otherwise through `ctx.header()`.
- */
-function writeHookHeader(ctx: Context, name: string, value?: string) {
-	if (!bufferAdapterHeader(ctx, name, value)) ctx.header(name, value)
-}
-
-/**
  * The `response` security hooks write to (see `createRequestOn` for why it is
- * built by a function).
+ * built by a function). Headers are buffered while the context is untouched
+ * (see `bufferAdapterHeader`), so a plain reply can still be built directly.
  */
 function createHookResponse(ctx: Context): SecurityHookResponse {
 	return {
-		removeHeader: name => writeHookHeader(ctx, name),
-		setHeader: (name, value) => writeHookHeader(ctx, name, value),
+		removeHeader: name => writeAdapterHeader(ctx, name, undefined),
+		setHeader: (name, value) => writeAdapterHeader(ctx, name, value),
 	}
 }
 
@@ -78,11 +70,11 @@ export function runSecurityHooks(
 /**
  * The response to a request that arrives once the application is shutting
  * down, for Nest 12's `return503OnClosing` option: `503` with
- * `Connection: close`.
+ * `Connection: close` unless `closeConnection` is `false` (HTTP/2).
  */
-export function createShutdownResponse() {
+export function createShutdownResponse(closeConnection = true) {
 	return new Response('Service Unavailable', {
-		headers: { connection: 'close' },
+		headers: closeConnection ? { connection: 'close' } : undefined,
 		status: 503,
 	})
 }

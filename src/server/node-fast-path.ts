@@ -3,6 +3,7 @@ import type { TLSSocket } from 'node:tls'
 import { getRequestListener } from '@hono/node-server'
 import type { Context, Hono, NotFoundHandler } from 'hono'
 import { prepareRequest } from '../request/request-layer'
+import { createBridgedRequestPrototype } from '../request/request-state-core'
 import { FastExchange } from './fast-dispatch'
 import { type FastPathOptions, FastRoutes } from './fast-routes'
 import {
@@ -84,27 +85,38 @@ class NodeExchange extends FastExchange {
 }
 
 /**
- * Serves plain Nest `GET` routes on Node.js without the Fetch round trip:
+ * Serves plain Nest routes on Node.js without the Fetch round trip, for
+ * requests without a body (see `FastRoutes.servesMethod`):
  * `@hono/node-server`'s lightweight request, Hono's `Context`, and the
- * adapter's request state are created exactly as on the Hono path, and the
- * route runs with `hono.fetch()`'s semantics (`FastExchange`), minus its
- * promise plumbing. Requests it does not cover go to `@hono/node-server`'s
- * listener unchanged.
+ * adapter's request state are created as on the Hono path, and the route
+ * runs with `hono.fetch()`'s semantics (`FastExchange`), minus its promise
+ * plumbing. Requests it does not cover, any with `Content-Length` or
+ * `Transfer-Encoding` included, go to `@hono/node-server`'s listener
+ * unchanged, which owns reading and draining request bodies.
  */
 export class NodeFastPath {
 	private readonly fastRoutes: FastRoutes
 	private readonly hono: Hono
-	private readonly prepare: (ctx: Context) => void
+	private readonly prepare: (ctx: Context) => Response | undefined
 	private prepared?: Promise<unknown>
+	/**
+	 * `@hono/node-server`'s request prototype with the adapter's `req.on()`
+	 * and `req.socket` bridges, so a request needs no `defineProperty()`.
+	 */
+	private readonly requestPrototype: object
 	private readonly runtime: FastPathRuntime
 	private verbatimHost?: string
 	private readonly writer: NodeListener
 
 	constructor(options: FastPathOptions, runtime: FastPathRuntime) {
-		const { adapterOptions, hono, securityHooks } = options
+		const { adapterOptions, controls, hono, securityHooks } = options
 		this.fastRoutes = new FastRoutes(options)
 		this.hono = hono
-		this.prepare = ctx => prepareRequest(ctx, adapterOptions, securityHooks)
+		this.prepare = ctx =>
+			prepareRequest(ctx, adapterOptions, securityHooks, controls)
+		this.requestPrototype = createBridgedRequestPrototype(
+			runtime.internals.requestPrototype
+		)
 		this.runtime = runtime
 		this.writer = getRequestListener(() => this.takePrepared(), {
 			overrideGlobalObjects: false,
@@ -129,9 +141,12 @@ export class NodeFastPath {
 	}
 
 	/**
-	 * Writes the result of a fast path request: string responses directly,
-	 * with the same calls as `@hono/node-server`, and everything else through
-	 * its writer, as the promise `hono.fetch()` would have returned.
+	 * Writes the result of a fast path request: string and empty responses
+	 * directly, with the same calls as `@hono/node-server`, and everything
+	 * else through its writer, as the promise `hono.fetch()` would have
+	 * returned. The writer takes the promise synchronously; it is cleared
+	 * afterwards in any case, so a writer that failed before taking it does
+	 * not hand it to a later request.
 	 */
 	respond({ incoming, outgoing }: NodeExchange, result: unknown) {
 		const { writeCachedResponse } = this.runtime
@@ -144,7 +159,11 @@ export class NodeFastPath {
 		)
 			return
 		this.prepared = Promise.resolve(result)
-		this.writer(incoming, outgoing)
+		try {
+			this.writer(incoming, outgoing)
+		} finally {
+			this.prepared = undefined
+		}
 	}
 
 	private takePrepared() {
@@ -161,34 +180,35 @@ export class NodeFastPath {
 	}
 
 	/**
-	 * Serves an HTTP/1.x `GET` request without body headers, with a request
+	 * Serves an HTTP/1.x request without `Content-Length` or
+	 * `Transfer-Encoding` of a method `FastRoutes` serves, with a request
 	 * target and `Host` that `@hono/node-server` uses verbatim, whose matched
 	 * handlers are exactly the adapter's request layer, its body layer, and a
-	 * Nest route. Returns `false` for any other request.
+	 * Nest route (or a preflight the request layer answers). Returns `false`
+	 * for any other request.
 	 */
 	private serve(incoming: IncomingMessage, outgoing: ServerResponse) {
-		const { headers, url } = incoming
+		const { headers, method, url } = incoming
 		const fastRoutes = this.fastRoutes
 		if (
-			incoming.method !== 'GET' ||
+			method === undefined ||
 			incoming.httpVersionMajor !== 1 ||
 			url === undefined ||
 			headers['content-length'] !== undefined ||
 			headers['transfer-encoding'] !== undefined ||
-			headers['content-type'] !== undefined ||
-			!fastRoutes.isEnabled()
+			!fastRoutes.servesMethod(method, headers['content-type'] !== undefined)
 		)
 			return false
 		const { host } = headers
 		if (!(host && this.isVerbatimHost(host))) return false
 		const path = getVerbatimPath(url)
 		if (path === undefined) return false
-		const matchResult = fastRoutes.match(path)
-		const route = matchResult && fastRoutes.getRoute(matchResult)
-		if (!route) return false
+		const matchResult = fastRoutes.match(method, path)
+		const route = matchResult && fastRoutes.getRoute(method, matchResult)
+		if (route === undefined) return false
 		const notFoundHandler = fastRoutes.notFoundHandler as NotFoundHandler
 
-		const request = this.createRequest(incoming, host, url)
+		const request = this.createRequest(incoming, method, host, url)
 		const env: NodeEnv = Object.create(Object.prototype)
 		env.incoming = incoming
 		env.outgoing = outgoing
@@ -218,17 +238,24 @@ export class NodeFastPath {
 		return true
 	}
 
-	/** `@hono/node-server`'s `newRequest()` for a verbatim target and host. */
-	private createRequest(incoming: IncomingMessage, host: string, url: string) {
-		const { incomingKey, methodKey, requestPrototype, urlKey } =
-			this.runtime.internals
-		const request = Object.create(requestPrototype) as Request &
+	/**
+	 * `@hono/node-server`'s `newRequest()` for a verbatim target and host. The
+	 * method is the parser's, which `@hono/node-server` keeps as it is.
+	 */
+	private createRequest(
+		incoming: IncomingMessage,
+		method: string,
+		host: string,
+		url: string
+	) {
+		const { incomingKey, methodKey, urlKey } = this.runtime.internals
+		const request = Object.create(this.requestPrototype) as Request &
 			Record<symbol, unknown>
 		const scheme = (incoming.socket as TLSSocket | null)?.encrypted
 			? 'https'
 			: 'http'
 		request[incomingKey] = incoming
-		request[methodKey] = 'GET'
+		request[methodKey] = method
 		request[urlKey] = `${scheme}://${host}${url}`
 		return request
 	}

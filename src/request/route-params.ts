@@ -10,14 +10,24 @@ interface OptionalParameterSuffixLike {
  * Sets `req.params` for the current route layer, stripping literal suffixes
  * from optional parameters such as `/:file{.json}`. Unless this is the last
  * layer that sets them, it keeps a copy, so the next layer can tell the edits
- * an earlier layer (such as Nest middleware) made.
+ * an earlier layer (such as Nest middleware) made. A request for exactly
+ * `parameterlessPath` gets empty params without asking Hono, unless an earlier
+ * layer's edits have to be carried over. Under a parent app's mount prefix,
+ * which may have params of its own (`/:tenant`), the request path is longer
+ * than the local one, so Hono is asked.
  */
 export function setRouteParams(
 	state: RequestState,
 	optionalParameterSuffixes: readonly OptionalParameterSuffixLike[],
-	isLastLayer = false
+	isLastLayer = false,
+	parameterlessPath?: string
 ) {
 	const { ctx } = state
+	if (ctx.req.path === parameterlessPath && !state.routeParams) {
+		if (!isLastLayer) state.routeParams = {}
+		getNestHonoRequest(ctx.req).params = {}
+		return
+	}
 	const params = ctx.req.param()
 	for (let index = optionalParameterSuffixes.length - 1; index >= 0; index--) {
 		const suffixEntry = optionalParameterSuffixes[index]
