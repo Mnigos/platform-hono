@@ -2,6 +2,7 @@ import { RequestMethod } from '@nestjs/common'
 import type { RequestHandler } from '@nestjs/common/interfaces/http/http-server.interface'
 import type { Context, Hono, MiddlewareHandler } from 'hono'
 import type { HonoAdapterOptions } from '../options'
+import type { BodyLayer } from '../request/body-limit-middleware'
 import { getRequestState } from '../request/request-state'
 import { syncRawRequest } from '../request/request-state-core'
 import { setRouteParams } from '../request/route-params'
@@ -68,11 +69,17 @@ export class RouteRegistry {
 	private readonly getRoutes = new WeakMap<Function, RouteHandlerOptions>()
 	private readonly triedHeadRoutes = new WeakMap<Context, Set<string>>()
 	private readonly adapterOptions: HonoAdapterOptions
+	private readonly bodyLayer?: BodyLayer
 	private readonly hono: Hono
 
-	constructor(hono: Hono, adapterOptions: HonoAdapterOptions) {
+	constructor(
+		hono: Hono,
+		adapterOptions: HonoAdapterOptions,
+		bodyLayer?: BodyLayer
+	) {
 		this.hono = hono
 		this.adapterOptions = adapterOptions
+		this.bodyLayer = bodyLayer
 	}
 
 	register(
@@ -83,6 +90,7 @@ export class RouteRegistry {
 		const [routePath, routeHandler] = getRouteAndHandler(pathOrHandler, handler)
 		const routeOptions: RouteHandlerOptions = {
 			adapterOptions: this.adapterOptions,
+			bodyLayer: this.bodyLayer,
 			optionalParameterSuffixes: getOptionalParameterSuffixes(routePath),
 			routeHandler: routeHandler as RequestHandler,
 			waitForNext: method === 'use',
@@ -167,6 +175,7 @@ export class RouteRegistry {
 			invokedContexts.add(ctx)
 			const state = getRequestState(ctx, this.adapterOptions)
 			syncRawRequest(state)
+			await this.bodyLayer?.prepare(ctx, state, false)
 			setRouteParams(state, optionalParameterSuffixes)
 			const response = await invokeHandler(callback, ctx, next, true)
 			if (response instanceof Response) return response

@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { Hono } from 'hono'
-import { createBodyLimitMiddleware } from '../request/body-limit-middleware'
+import { BodyLayer } from '../request/body-limit-middleware'
 import { createRequestLayer } from '../request/request-layer'
 import { RouteRegistry } from '../routing/route-registry'
 import { BunFastPath, createBunFastPath } from './bun-fast-path'
@@ -38,7 +38,7 @@ function fixture() {
 		securityHooks: [],
 	}
 	hono.use(requestLayer)
-	hono.use(createBodyLimitMiddleware({ adapterOptions: {} }))
+	hono.use(new BodyLayer({ adapterOptions: {} }).handler)
 	routes.register('get', '/health', (_req, ctx) => ctx.text('healthy'))
 	return options
 }
@@ -111,7 +111,7 @@ describe('fast path startup probes', () => {
 		expect(getAdapterContextClass).not.toHaveBeenCalled()
 	})
 
-	test('passes hono.fetch to Bun.serve when the probe fails', async () => {
+	test('passes hono.fetch behind the URL check to Bun.serve when the probe fails', async () => {
 		const serve = vi.fn((_options: { fetch: Hono['fetch'] }) => ({
 			hostname: 'localhost',
 			port: 1234,
@@ -124,14 +124,16 @@ describe('fast path startup probes', () => {
 		const server = createServer(options.hono, {}, { runtime: 'bun' }, fastPath)
 
 		server.listen(0)
-		expect(serve).toHaveBeenCalledWith(
-			expect.objectContaining({ fetch: options.hono.fetch })
-		)
 		const response = await serve.mock.calls[0]?.[0].fetch(
 			new Request('http://localhost/health'),
 			{}
 		)
 		expect(await response?.text()).toBe('healthy')
+		const relative = await serve.mock.calls[0]?.[0].fetch(
+			{ url: '/health' } as Request,
+			{}
+		)
+		expect(relative?.status).toBe(400)
 		await new Promise<void>(resolve => server.close(() => resolve()))
 	})
 })

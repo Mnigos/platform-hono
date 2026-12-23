@@ -221,8 +221,9 @@ describe('GET body parsing', () => {
 						bodyUndefined: true,
 						rawBodyUndefined: true,
 						hasRawBody: false,
-						ownHeaders:
-							!isBunRuntime || parser === 'raw' || parser === 'custom',
+						// Explicit parsers add no Hono middleware, so Bun keeps the
+						// GET on its fast path, whose context reads headers lazily.
+						ownHeaders: !isBunRuntime,
 					},
 				})
 			} finally {

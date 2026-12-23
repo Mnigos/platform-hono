@@ -19,9 +19,21 @@ export interface BunRuntimeOptions {
 	/**
 	 * Seconds a connection may stay idle before Bun closes it. Bun counts a slow
 	 * handler that has not written any bytes yet as idle. `0` disables the
-	 * timeout. Defaults to 255, Bun's maximum.
+	 * timeout. Defaults to 255, Bun's maximum, which outlasts the 60 second
+	 * idle timeout of common load balancers.
 	 */
 	idleTimeout?: number
+	/**
+	 * Largest request body `Bun.serve` accepts, in bytes. Bun answers a larger
+	 * body with its own `413`, without the adapter's error format, CORS, or
+	 * security headers. On the supported Bun 1.3 releases Bun checks it
+	 * against the declared `Content-Length` before dispatch, so streamed
+	 * (chunked) bodies still rely on `bodyLimit` and `requestSizeLimits`,
+	 * which stay the primary limits. A positive safe integer (`0` is
+	 * rejected, since Bun would read it as its 128 MiB default); defaults to
+	 * `Number.MAX_SAFE_INTEGER` (no transport cap).
+	 */
+	maxRequestBodySize?: number
 }
 
 /**

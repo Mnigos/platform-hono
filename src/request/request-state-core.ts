@@ -16,13 +16,33 @@ export type Listener = (...args: unknown[]) => void
  * route layer instead of being recomputed per layer.
  */
 export interface RequestState extends ContextTracking {
+	/** The `req.body` the adapter's parser set, to drop on a replaced request. */
+	adapterBody?: unknown
+	/** The `req.rawBody` the adapter's parser set, to drop on a replaced request. */
+	adapterRawBody?: Buffer
+	/**
+	 * The `ctx.req.raw` the state was last attached to. A different one,
+	 * also a previous request that already carries the state, is adopted
+	 * again.
+	 */
+	attachedRaw?: Request
 	contentType?: string | null
 	ctx: Context
 	currentRaw?: Request
+	/**
+	 * Set once the request reached the layer `BodyLayer.createParseLayer()`
+	 * returns, after which the default parsers are no longer deferred.
+	 */
+	deferredParseReached?: boolean
 	headers?: Record<string, string>
 	headersSource?: Request
 	incoming?: NodeIncoming
 	ip?: string | null
+	/**
+	 * The `ctx.req.raw` the body layer last enforced the body limits for; a
+	 * different one was installed by middleware and is checked again.
+	 */
+	limitCheckedRaw?: Request
 	method: string
 	on: (event: string, listener: Listener) => unknown
 	options: HonoAdapterOptions
@@ -81,12 +101,18 @@ const LAZY_RAW_ACCESSOR = {
 	},
 } as const satisfies PropertyDescriptor
 
+/**
+ * Creates the adapter's own unread copy of a parsed body. It is attached
+ * without adopting it as a replacement: it has the request's metadata, and
+ * the body it was parsed from already passed the body limits.
+ */
 function materializeRawRequest(state: RequestState) {
 	const { ctx, pendingRawRequest } = state
 	state.pendingRawRequest = undefined
 	const rawRequest = pendingRawRequest ? pendingRawRequest() : state.rawRequest
 	defineValue(ctx.req, 'raw', rawRequest)
-	syncRawRequest(state)
+	attachRawRequest(state, rawRequest)
+	state.limitCheckedRaw = rawRequest
 	return rawRequest
 }
 
@@ -148,17 +174,40 @@ export function getCurrentRequest(state: RequestState) {
 }
 
 /**
- * Recomputes request metadata after middleware replaced `ctx.req.raw`, for
- * example to rewrite the URL. The original transport request stays in
- * `state.rawRequest` for runtime APIs such as Bun's `requestIP()`.
+ * Recomputes request metadata after `ctx.req.raw` was replaced, for example
+ * by middleware that rewrites the URL. A body the adapter parsed from the
+ * previous request no longer describes this one and is dropped, so it is
+ * parsed again from the replacement. The original transport request stays
+ * in `state.rawRequest` for runtime APIs such as Bun's `requestIP()`.
  */
 function adoptReplacedRequest(state: RequestState, rawRequest: Request) {
-	state.currentRaw = rawRequest
+	state.currentRaw = rawRequest === state.rawRequest ? undefined : rawRequest
 	state.contentType = undefined
 	state.method = rawRequest.method
 	state.pathname = getUrlPathname(rawRequest.url)
 	state.skipBodyParser = undefined
-	getNestHonoRequest(state.ctx.req).baseUrl = state.pathname
+	const req = getNestHonoRequest(state.ctx.req)
+	req.baseUrl = state.pathname
+	if (state.adapterBody !== undefined && req.body === state.adapterBody)
+		req.body = undefined
+	if (
+		state.adapterRawBody !== undefined &&
+		req.rawBody === state.adapterRawBody
+	)
+		req.rawBody = undefined
+	state.adapterBody = undefined
+	state.adapterRawBody = undefined
+}
+
+function attachRawRequest(
+	state: RequestState,
+	rawRequest: Request & Partial<StateCarrier>
+) {
+	state.attachedRaw = rawRequest
+	rawRequest[REQUEST_STATE] = state
+	rawRequest.on = state.on
+	if (state.incoming?.socket && !rawRequest.socket)
+		Object.defineProperty(rawRequest, 'socket', SOCKET_ACCESSOR)
 }
 
 /**
@@ -168,12 +217,22 @@ function adoptReplacedRequest(state: RequestState, rawRequest: Request) {
 export function syncRawRequest(state: RequestState) {
 	if (state.pendingRawRequest) return
 	const rawRequest = state.ctx.req.raw as Request & Partial<StateCarrier>
-	if (rawRequest[REQUEST_STATE] === state) return
-	if (rawRequest !== state.rawRequest) adoptReplacedRequest(state, rawRequest)
-	rawRequest[REQUEST_STATE] = state
-	rawRequest.on = state.on
-	if (state.incoming?.socket && !rawRequest.socket)
-		Object.defineProperty(rawRequest, 'socket', SOCKET_ACCESSOR)
+	const { attachedRaw } = state
+	if (rawRequest === attachedRaw) return
+	// Compared with the request attached last, not by the state a request
+	// carries: middleware can restore an earlier request after a swap.
+	if (attachedRaw !== undefined || rawRequest !== state.rawRequest)
+		adoptReplacedRequest(state, rawRequest)
+	attachRawRequest(state, rawRequest)
+}
+
+/**
+ * Whether middleware installed a `ctx.req.raw` the body layer has not
+ * enforced the body limits for. Never materializes the adapter's lazy copy of
+ * a parsed body, so the common path stays synchronous.
+ */
+export function hasUncheckedRawRequest(state: RequestState) {
+	return !state.pendingRawRequest && state.limitCheckedRaw !== state.ctx.req.raw
 }
 
 /**
