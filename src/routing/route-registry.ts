@@ -50,13 +50,15 @@ export type HonoRouteMethod =
 	| 'use'
 
 /**
- * Whether a route path has Hono params (`:name`) or a wildcard, whose values
- * `ctx.req.param()` has to read.
+ * The only Hono path of a route, when it has no params (`:name`) or wildcard
+ * whose values `ctx.req.param()` has to read. `undefined` for several paths:
+ * one of them may equal another one under a mount prefix (`/a/b` and `/b`
+ * mounted at `/:tenant`), so the request path does not tell them apart.
  */
-function hasRouteParams(honoPaths: Iterable<string>) {
-	for (const path of honoPaths)
-		if (path.includes(':') || path.includes('*')) return true
-	return false
+function getParameterlessPath(honoPaths: ReadonlySet<string>) {
+	const [path] = honoPaths
+	if (honoPaths.size !== 1 || path?.includes(':') || path?.includes('*')) return
+	return path
 }
 
 function getRouteAndHandler(
@@ -103,8 +105,8 @@ export class RouteRegistry {
 		const routeOptions: RouteHandlerOptions = {
 			adapterOptions: this.adapterOptions,
 			bodyLayer: this.bodyLayer,
-			hasParams: hasRouteParams(honoPaths),
 			optionalParameterSuffixes: getOptionalParameterSuffixes(routePath),
+			parameterlessPath: getParameterlessPath(honoPaths),
 			routeHandler: routeHandler as RequestHandler,
 			waitForNext: method === 'use',
 		}
@@ -181,7 +183,7 @@ export class RouteRegistry {
 		const method = RequestMethod[requestMethod]
 		const optionalParameterSuffixes = getOptionalParameterSuffixes(path)
 		const honoPaths = new Set(normalizeHonoPaths(path))
-		const hasParams = hasRouteParams(honoPaths)
+		const parameterlessPath = getParameterlessPath(honoPaths)
 		if (!(method || isAllMethods))
 			throw new Error(`Unsupported request method: ${requestMethod}`)
 
@@ -192,7 +194,7 @@ export class RouteRegistry {
 			const state = getRequestState(ctx, this.adapterOptions)
 			syncRawRequest(state)
 			await this.bodyLayer?.prepare(ctx, state, false)
-			setRouteParams(state, optionalParameterSuffixes, false, hasParams)
+			setRouteParams(state, optionalParameterSuffixes, false, parameterlessPath)
 			const response = await invokeHandler(callback, ctx, next, true)
 			if (response instanceof Response) return response
 		}
