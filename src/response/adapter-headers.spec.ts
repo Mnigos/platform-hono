@@ -377,6 +377,26 @@ describe('adapter header buffer', () => {
 		await expect(response.json()).resolves.toEqual({ ok: true })
 	})
 
+	test('keeps buffered security headers for the error reply when a direct reply throws', async () => {
+		const adapter = createSecuredAdapter()
+		let failure: unknown
+		adapter.get('/no-content', (_req, ctx) => {
+			try {
+				adapter.reply(ctx, { ok: true }, 204)
+			} catch (error) {
+				failure = error
+				adapter.reply(ctx, { statusCode: 500 }, 500)
+			}
+		})
+
+		const response = await adapter.hono.request('/no-content')
+
+		expect(failure).toBeInstanceOf(TypeError)
+		expect(response.status).toBe(500)
+		expectSecurityHeaders(response)
+		await expect(response.json()).resolves.toEqual({ statusCode: 500 })
+	})
+
 	test('builds Node.js direct replies with buffered headers', async () => {
 		const adapter = createSecuredAdapter()
 		let reply: Response | undefined
