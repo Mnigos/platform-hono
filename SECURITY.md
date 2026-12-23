@@ -38,6 +38,20 @@ details in public discussions.
   body limits and before any middleware or mounted Hono app.
 - HTTP/2 request bodies on Node.js are always counted, also for `GET` and
   `HEAD` and when `Content-Length` is declared.
+- A Node.js HTTP/1.x request whose body goes over its limit while it is read
+  gets its `413` (or multipart `400`) with `Connection: close`, and the rest
+  of its body is discarded, up to 1 MiB more and until 500 ms after the
+  response, so a client still sending can read the response; past that the
+  request is destroyed. A half-read body never stays on a kept-alive
+  connection. A declared `Content-Length` over the limit is refused unread on
+  Node's `IncomingMessage` itself, also with `Connection: close`, and the
+  request is destroyed after the response. HTTP/2 streams end after the
+  response, without `Connection: close`.
+- On Node.js a body is read from `IncomingMessage` directly only while
+  `@hono/node-server` still owns it unread (no Fetch request created, no
+  `rawBody`, no stream encoding, not read, errored, or aborted); every other
+  body, a native or wrapped Fetch request's included, is read from its Fetch
+  stream, within the same limits.
 - `bun.maxRequestBodySize` is checked by Bun against the declared
   `Content-Length` on the supported Bun 1.3 releases. Streamed (chunked)
   bodies rely on the adapter's `bodyLimit` and `requestSizeLimits`.

@@ -3,6 +3,7 @@ import { getNestHonoRequest, type NestHonoRequest } from '../helpers/request'
 import type { HonoAdapterOptions } from '../options'
 import type { ContextTracking } from '../response/context-tracking'
 import type { SseBridge } from '../response/sse-bridge'
+import { hasFetchHeaders } from '../server/node-internals'
 import {
 	getNodeBindings,
 	getRequestHeader,
@@ -23,6 +24,11 @@ export type Listener = (...args: unknown[]) => void
 export interface RequestState extends ContextTracking {
 	/** The `req.body` the adapter's parser set, to drop on a replaced request. */
 	adapterBody?: unknown
+	/**
+	 * The `req.query` the adapter computed from the URL, to drop on a replaced
+	 * request; one middleware assigned is kept.
+	 */
+	adapterQuery?: object
 	/** The `req.rawBody` the adapter's parser set, to drop on a replaced request. */
 	adapterRawBody?: Buffer
 	/**
@@ -31,6 +37,12 @@ export interface RequestState extends ContextTracking {
 	 * again.
 	 */
 	attachedRaw?: Request
+	/**
+	 * The bytes of a body the body limits read to count it, which the parser
+	 * reads instead of reading the body again. Dropped when middleware
+	 * replaces `ctx.req.raw`.
+	 */
+	bufferedBody?: Uint8Array<ArrayBuffer>
 	contentType?: string | null
 	ctx: Context
 	currentRaw?: Request
@@ -65,6 +77,8 @@ export interface RequestState extends ContextTracking {
 type RequestOn = (event: string, listener: Listener) => unknown
 
 export const REQUEST_STATE = Symbol('platformHonoRequestState')
+/** Where the Nest request view keeps `req.query` (see `getNestRequest`). */
+export const NEST_QUERY = Symbol('platformHonoNestQuery')
 /** Marks a request prototype that carries the `on` and `socket` bridges. */
 const BRIDGED_REQUEST = Symbol('platformHonoBridgedRequest')
 
@@ -275,6 +289,19 @@ function adoptReplacedRequest(state: RequestState, rawRequest: Request) {
 		req.rawBody = undefined
 	state.adapterBody = undefined
 	state.adapterRawBody = undefined
+	state.bufferedBody = undefined
+	// `req.query` and, behind a trusted proxy, `req.ip` describe the previous
+	// request: they are computed again from this one when read. Values
+	// middleware assigned are own properties the adapter never computed, and
+	// stay.
+	const carrier = state.ctx.req as Context['req'] & { [NEST_QUERY]?: unknown }
+	if (
+		state.adapterQuery !== undefined &&
+		carrier[NEST_QUERY] === state.adapterQuery
+	)
+		carrier[NEST_QUERY] = undefined
+	state.adapterQuery = undefined
+	if (state.options.trustProxy) state.ip = undefined
 }
 
 function attachRawRequest(
@@ -348,15 +375,16 @@ export function isOriginalRequest(state: RequestState) {
 
 /**
  * Reads a header of the current request: from Node's parsed headers while the
- * original request is in place, from the replacement request otherwise.
+ * original request (or the adapter's lazy copy of it) is in place and its
+ * Fetch `Headers` were never created, from the Fetch headers otherwise, so
+ * edits made in place (`ctx.req.raw.headers.set()`) are read too. Never
+ * creates a lazy `ctx.req.raw`.
  */
 export function getCurrentRequestHeader(ctx: Context, name: string) {
 	const state = getExistingState(ctx)
 	if (!state) return getRequestHeader(ctx, name)
-	if (isOriginalRequest(state))
-		return readRequestHeader(state.rawRequest, state.incoming, name)
-	const request = state.pendingRawRequest
-		? (state.currentRaw ?? state.rawRequest)
-		: ctx.req.raw
+	const request = getCurrentRequest(state)
+	if (request === state.rawRequest && !hasFetchHeaders(request))
+		return readRequestHeader(request, state.incoming, name)
 	return request.headers.get(name) ?? undefined
 }

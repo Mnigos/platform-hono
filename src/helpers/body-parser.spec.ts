@@ -263,32 +263,78 @@ describe('body parser helpers', () => {
 		expect(destroy).toHaveBeenCalled()
 	})
 
-	test.each([
-		'finish',
-		'close',
-	])('pauses a streamed Node body over the limit and destroys it on outgoing %s', async event => {
+	function createStreamedNodeContext(httpVersionMajor: number) {
 		const incoming = Object.assign(new Readable({ read: () => undefined }), {
 			headers: { 'transfer-encoding': 'chunked' },
-			httpVersionMajor: 1,
+			httpVersionMajor,
 		})
-		const pause = vi.spyOn(incoming, 'pause')
-		const destroy = vi.spyOn(incoming, 'destroy')
 		const outgoing = Object.assign(new EventEmitter(), {
 			destroyed: false,
+			headersSent: false,
+			setHeader: vi.fn(),
 			writableFinished: false,
 		})
 		const ctx = createContext({ environment: { incoming, outgoing } })
 		incoming.push('xxxx')
+		return { ctx, incoming, outgoing }
+	}
+
+	test('pauses a streamed HTTP/2 Node body over the limit and destroys it on outgoing finish', async () => {
+		const { ctx, incoming, outgoing } = createStreamedNodeContext(2)
+		const pause = vi.spyOn(incoming, 'pause')
+		const destroy = vi.spyOn(incoming, 'destroy')
 
 		await expect(
 			enforceRequestBodyLimit(ctx, { bodyLimit: 3 })
 		).rejects.toBeInstanceOf(PayloadTooLargeException)
 		expect(pause).toHaveBeenCalled()
 		expect(destroy).not.toHaveBeenCalled()
-		expect(incoming.destroyed).toBe(false)
+		expect(outgoing.setHeader).not.toHaveBeenCalled()
 
-		outgoing.emit(event)
+		outgoing.emit('finish')
 		expect(destroy).toHaveBeenCalledOnce()
+		expect(outgoing.listenerCount('finish')).toBe(0)
+		expect(outgoing.listenerCount('close')).toBe(0)
+	})
+
+	test('drains a streamed HTTP/1.x Node body over the limit with Connection: close, until 500 ms after the response', async () => {
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+		try {
+			const { ctx, incoming, outgoing } = createStreamedNodeContext(1)
+			const destroy = vi.spyOn(incoming, 'destroy')
+
+			await expect(
+				enforceRequestBodyLimit(ctx, { bodyLimit: 3 })
+			).rejects.toBeInstanceOf(PayloadTooLargeException)
+			expect(outgoing.setHeader).toHaveBeenCalledWith('connection', 'close')
+			// The stream flows once the iterator let go of it.
+			await new Promise(resolve => setImmediate(resolve))
+			expect(incoming.isPaused()).toBe(false)
+
+			outgoing.emit('finish')
+			expect(destroy).not.toHaveBeenCalled()
+			vi.advanceTimersByTime(500)
+			expect(destroy).toHaveBeenCalledOnce()
+			expect(incoming.listenerCount('data')).toBe(0)
+			expect(outgoing.listenerCount('finish')).toBe(0)
+			expect(outgoing.listenerCount('close')).toBe(0)
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	test('destroys a drained HTTP/1.x Node body at once when the response closes unsent', async () => {
+		const { ctx, incoming, outgoing } = createStreamedNodeContext(1)
+		const destroy = vi.spyOn(incoming, 'destroy')
+
+		await expect(
+			enforceRequestBodyLimit(ctx, { bodyLimit: 3 })
+		).rejects.toBeInstanceOf(PayloadTooLargeException)
+		outgoing.emit('close')
+
+		expect(destroy).toHaveBeenCalledOnce()
+		expect(incoming.listenerCount('data')).toBe(0)
+		expect(outgoing.listenerCount('finish')).toBe(0)
 	})
 
 	test('destroys a bodyless Node request at once without a pending response', async () => {

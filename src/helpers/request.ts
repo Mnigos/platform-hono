@@ -37,23 +37,22 @@ function parseHostname(url: string) {
 }
 
 /**
- * Host name of a request, from the `Host` header or else the request URL.
- * A malformed `Host` falls back to the request URL's host name, and to `''`
- * when that cannot be parsed either; it never throws.
+ * Host name of a request, from its `Host` header or else its URL. A malformed
+ * `Host` falls back to the URL's host name, and to `''` when that cannot be
+ * parsed either; it never throws.
  */
-export function getRequestHostname(request: Context['req']) {
-	const host = request.header('host')
+export function getRequestHostname(host: string | undefined, url: string) {
 	const hostname =
 		host && !INVALID_HOST_REGEX.test(host)
 			? parseHostname(`http://${host}`)
 			: undefined
-	return hostname ?? parseHostname(request.url) ?? ''
+	return hostname ?? parseHostname(url) ?? ''
 }
 
 /**
  * Path and query string of a request URL, as Express `req.originalUrl`.
  */
-export function getRequestPathWithSearch(request: Context['req']) {
-	const url = new URL(request.url)
+export function getRequestPathWithSearch(requestUrl: string) {
+	const url = new URL(requestUrl)
 	return `${url.pathname}${url.search}`
 }

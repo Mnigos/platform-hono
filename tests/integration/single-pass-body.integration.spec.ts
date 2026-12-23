@@ -1,0 +1,463 @@
+import 'reflect-metadata'
+import { type IncomingHttpHeaders, request, type Server } from 'node:http'
+import type { NestApplicationOptions } from '@nestjs/common'
+import {
+	Body,
+	Controller,
+	Headers,
+	Injectable,
+	Ip,
+	type MiddlewareConsumer,
+	Module,
+	type NestMiddleware,
+	type NestModule,
+	Post,
+	Query,
+	Req,
+	RequestMethod,
+} from '@nestjs/common'
+import { NestFactory } from '@nestjs/core'
+import type { Context } from 'hono'
+import { HonoAdapter, type HonoAdapterOptions } from '../../src'
+import { getNestHonoRequest } from '../../src/helpers/request'
+import {
+	REQUEST_STATE,
+	type RequestState,
+} from '../../src/request/request-state-core'
+
+type StateRequest = Context['req'] & { [REQUEST_STATE]?: RequestState }
+
+function isPending(req: StateRequest) {
+	return req[REQUEST_STATE]?.pendingRawRequest !== undefined
+}
+
+let adapterRef: HonoAdapter | undefined
+const exactDecoder = new TextDecoder('utf-8', { ignoreBOM: true })
+
+@Injectable()
+class MetadataMiddleware implements NestMiddleware {
+	use(req: StateRequest, _ctx: Context, next: () => void) {
+		getNestHonoRequest(req).middlewarePending = isPending(req)
+		next()
+	}
+}
+
+@Controller()
+class LazyController {
+	@Post('/echo')
+	async echo(
+		@Body() body: unknown,
+		@Query() query: Record<string, string>,
+		@Headers('x-test') header: string,
+		@Ip() ip: string,
+		@Req() req: StateRequest
+	) {
+		const adapter = adapterRef as HonoAdapter
+		const metadata = {
+			hostname: adapter.getRequestHostname(req),
+			method: adapter.getRequestMethod(req),
+			origin: getNestHonoRequest(req).headers?.origin,
+			url: adapter.getRequestUrl(req),
+		}
+		const nestReq = getNestHonoRequest(req)
+		const pendingInHandler = isPending(req)
+		// Decoded without dropping a BOM, to show the exact bytes.
+		const replayed = exactDecoder.decode(await req.raw.arrayBuffer())
+		return {
+			body,
+			header,
+			headers: nestReq.headers?.['x-test'],
+			ip,
+			metadata,
+			middlewarePending: nestReq.middlewarePending,
+			pendingAfterRead: isPending(req),
+			pendingInHandler,
+			query: { ...query },
+			replayed,
+		}
+	}
+
+	@Post('/stream')
+	async stream(@Req() req: StateRequest) {
+		const nestReq = getNestHonoRequest(req)
+		return {
+			parsed: nestReq.body !== undefined,
+			text: await req.raw.text(),
+		}
+	}
+}
+
+@Module({ controllers: [LazyController] })
+class LazyModule implements NestModule {
+	configure(consumer: MiddlewareConsumer) {
+		// An excluded route makes Nest read the request method and URL.
+		consumer
+			.apply(MetadataMiddleware)
+			.exclude({ method: RequestMethod.GET, path: '/excluded' })
+			.forRoutes('*path')
+	}
+}
+
+async function startLazyApp(
+	adapterOptions: HonoAdapterOptions = {},
+	options: NestApplicationOptions = {},
+	setup?: (app: Awaited<ReturnType<typeof NestFactory.create>>) => void
+) {
+	const adapter = new HonoAdapter(adapterOptions)
+	adapterRef = adapter
+	const app = await NestFactory.create(LazyModule, adapter, {
+		logger: false,
+		...options,
+	})
+	setup?.(app)
+	await app.listen(0)
+	const address = (adapter.getHttpServer() as Server).address()
+	if (!address || typeof address === 'string')
+		throw new Error('Could not resolve test server address')
+	return {
+		baseUrl: `http://127.0.0.1:${address.port}`,
+		close: () => app.close(),
+	}
+}
+
+interface RawResponse {
+	body: string
+	headers: IncomingHttpHeaders
+	status?: number
+}
+
+/** Posts a body in chunks with `Transfer-Encoding: chunked`. */
+function postChunked(
+	url: string,
+	chunks: (string | Uint8Array)[],
+	headers: Record<string, string>
+) {
+	return new Promise<RawResponse>((resolve, reject) => {
+		const client = request(
+			url,
+			{
+				headers: { ...headers, 'transfer-encoding': 'chunked' },
+				method: 'POST',
+			},
+			response => {
+				const received: Buffer[] = []
+				response.on('data', chunk => received.push(Buffer.from(chunk)))
+				response.on('error', reject)
+				response.on('end', () =>
+					resolve({
+						body: Buffer.concat(received).toString(),
+						headers: response.headers,
+						status: response.statusCode,
+					})
+				)
+			}
+		)
+		client.on('error', reject)
+		for (const chunk of chunks) client.write(chunk)
+		client.end()
+	})
+}
+
+const isBun = 'Bun' in globalThis
+const BOUNDARY = 'single-pass'
+const multipart = `--${BOUNDARY}\r\nContent-Disposition: form-data; name="a"\r\n\r\none\r\n--${BOUNDARY}\r\nContent-Disposition: form-data; name="f"; filename="f.txt"\r\nContent-Type: text/plain\r\n\r\nfile\r\n--${BOUNDARY}--\r\n`
+
+describe('single-pass request bodies', () => {
+	afterEach(() => {
+		adapterRef = undefined
+	})
+
+	test.each([
+		['framed', 'static'],
+		['chunked', 'static'],
+		['framed', 'dynamic'],
+		['chunked', 'dynamic'],
+	] as const)('keeps a %s body unread through %s CORS and Nest metadata until ctx.req.raw is read', async (framing, cors) => {
+		const app = await startLazyApp({ trustProxy: true }, {}, nestApp => {
+			nestApp.enableCors(
+				cors === 'static'
+					? { origin: 'https://app.test' }
+					: {
+							origin: (
+								origin: string | undefined,
+								callback: (error: Error | null, allow?: boolean) => void
+							) => callback(null, origin === 'https://app.test'),
+						}
+			)
+		})
+		const payload = '{"message":"żółw"}'
+		const headers = {
+			'content-type': 'application/json',
+			host: 'api.test',
+			origin: 'https://app.test',
+			'x-forwarded-for': '203.0.113.7',
+			'x-test': 'yes',
+		}
+		try {
+			const url = `${app.baseUrl}/echo?a=1&a=2`
+			const response =
+				framing === 'framed'
+					? await new Promise<RawResponse>((resolve, reject) => {
+							const client = request(url, { headers, method: 'POST' }, res => {
+								const received: Buffer[] = []
+								res.on('data', chunk => received.push(Buffer.from(chunk)))
+								res.on('end', () =>
+									resolve({
+										body: Buffer.concat(received).toString(),
+										headers: res.headers,
+										status: res.statusCode,
+									})
+								)
+							})
+							client.on('error', reject)
+							client.end(payload)
+						})
+					: await postChunked(url, ['{"message":', '"żółw"}'], headers)
+			expect(response.status).toBe(201)
+			expect(response.headers['access-control-allow-origin']).toBe(
+				'https://app.test'
+			)
+			expect(JSON.parse(response.body)).toEqual({
+				body: { message: 'żółw' },
+				header: 'yes',
+				headers: 'yes',
+				ip: '203.0.113.7',
+				metadata: {
+					hostname: 'api.test',
+					method: 'POST',
+					origin: 'https://app.test',
+					url: '/echo?a=1&a=2',
+				},
+				middlewarePending: true,
+				pendingAfterRead: false,
+				pendingInHandler: true,
+				query: { a: ['1', '2'] },
+				replayed: payload,
+			})
+		} finally {
+			await app.close()
+		}
+	})
+
+	test.each([
+		'framed',
+		'chunked',
+	])('parses BOM-prefixed JSON sent %s', async framing => {
+		const app = await startLazyApp()
+		const payload = '\uFEFF{"ok":true}'
+		try {
+			const response =
+				framing === 'framed'
+					? await fetch(`${app.baseUrl}/echo`, {
+							body: payload,
+							headers: { 'content-type': 'application/json' },
+							method: 'POST',
+						}).then(async res => ({
+							body: await res.text(),
+							status: res.status,
+						}))
+					: await postChunked(
+							`${app.baseUrl}/echo`,
+							['\uFEFF{"ok"', ':true}'],
+							{
+								'content-type': 'application/json',
+							}
+						)
+			expect(response.status).toBe(201)
+			const result = JSON.parse(response.body)
+			expect(result.body).toEqual({ ok: true })
+			// The unread copy keeps the exact bytes, BOM included.
+			expect(result.replayed).toBe(payload)
+		} finally {
+			await app.close()
+		}
+	})
+
+	test.each([
+		['application/json', ['{"a":', '[1,2]}'], { a: [1, 2] }],
+		['text/plain', ['hello ', 'world'], 'hello world'],
+		[
+			'application/x-www-form-urlencoded',
+			['a=1&', 'b=2&b=3'],
+			{ a: '1', b: ['2', '3'] },
+		],
+	] as const)('parses a chunked %s body read once', async (contentType, chunks, parsed) => {
+		const app = await startLazyApp()
+		try {
+			const response = await postChunked(`${app.baseUrl}/echo`, [...chunks], {
+				'content-type': contentType,
+			})
+			expect(response.status).toBe(201)
+			const result = JSON.parse(response.body)
+			expect(result.body).toEqual(parsed)
+			expect(result.replayed).toBe(chunks.join(''))
+		} finally {
+			await app.close()
+		}
+	})
+
+	test.each([
+		['without multipartLimits', {}],
+		['with multipartLimits', { multipartLimits: { fileSize: 100, files: 1 } }],
+	] as const)('parses a chunked multipart body %s', async (_name, options) => {
+		const app = await startLazyApp(options)
+		try {
+			const response = await postChunked(
+				`${app.baseUrl}/echo`,
+				[multipart.slice(0, 40), multipart.slice(40)],
+				{ 'content-type': `multipart/form-data; boundary=${BOUNDARY}` }
+			)
+			expect(response.status).toBe(201)
+			const result = JSON.parse(response.body)
+			expect(result.body.a).toBe('one')
+			expect(result.replayed).toBe(multipart)
+		} finally {
+			await app.close()
+		}
+	})
+
+	test('rejects a chunked multipart body over multipartLimits', async () => {
+		const app = await startLazyApp({ multipartLimits: { files: 0 } })
+		try {
+			const response = await postChunked(
+				`${app.baseUrl}/echo`,
+				[multipart.slice(0, 40), multipart.slice(40)],
+				{ 'content-type': `multipart/form-data; boundary=${BOUNDARY}` }
+			)
+			expect(response.status).toBe(400)
+		} finally {
+			await app.close()
+		}
+	})
+
+	test.each<[string, HonoAdapterOptions, NestApplicationOptions]>([
+		['skipBodyParserFor', { skipBodyParserFor: ['/stream'] }, {}],
+		['bodyParser: false', {}, { bodyParser: false }],
+	])('replays a chunked body unread with %s', async (_name, adapterOptions, options) => {
+		const app = await startLazyApp(adapterOptions, options)
+		try {
+			const response = await postChunked(
+				`${app.baseUrl}/stream`,
+				['{"raw":', 'true}'],
+				{ 'content-type': 'application/json' }
+			)
+			expect(response.status).toBe(201)
+			expect(JSON.parse(response.body)).toEqual({
+				parsed: false,
+				text: '{"raw":true}',
+			})
+		} finally {
+			await app.close()
+		}
+	})
+
+	/**
+	 * Sends `writes` chunks of `chunk` on one connection, one after another,
+	 * until the response arrives. Resolves with the response and whether the
+	 * server closed the connection after it; a write failing after the
+	 * response does not count.
+	 */
+	function postUntilAnswered(
+		url: string,
+		chunk: string,
+		writes: number,
+		headers: Record<string, string>
+	) {
+		return new Promise<RawResponse & { closed: Promise<void> }>(
+			(resolve, reject) => {
+				let done = false
+				let markClosed: () => void = () => undefined
+				const closed = new Promise<void>(resolveClosed => {
+					markClosed = resolveClosed
+				})
+				const client = request(
+					url,
+					{ agent: false, headers, method: 'POST' },
+					res => {
+						const received: Buffer[] = []
+						res.on('data', data => received.push(Buffer.from(data)))
+						res.on('end', () => {
+							done = true
+							resolve({
+								body: Buffer.concat(received).toString(),
+								closed,
+								headers: res.headers,
+								status: res.statusCode,
+							})
+						})
+					}
+				)
+				client.on('socket', socket => socket.once('close', () => markClosed()))
+				client.on('error', error => {
+					if (!done) reject(error)
+				})
+				let written = 0
+				const write = () => {
+					if (done || written >= writes) return
+					written += 1
+					client.write(chunk, () => setTimeout(write, 1))
+				}
+				write()
+			}
+		)
+	}
+
+	test('answers a chunked body over the limit with 413 and Connection: close while the client keeps sending', async () => {
+		const app = await startLazyApp({ bodyLimit: 1024 })
+		try {
+			const response = await postUntilAnswered(
+				`${app.baseUrl}/echo`,
+				'x'.repeat(16 * 1024),
+				64,
+				{ 'content-type': 'text/plain', 'transfer-encoding': 'chunked' }
+			)
+			expect(response.status).toBe(413)
+			expect(JSON.parse(response.body)).toMatchObject({ statusCode: 413 })
+			// The rest of the body was drained, and the connection ends with the
+			// response, so the client never reuses it.
+			if (!isBun) {
+				expect(response.headers.connection).toBe('close')
+				await response.closed
+			}
+		} finally {
+			await app.close()
+		}
+	})
+
+	test('closes the connection after the 413 when the client sends past the drain limit', async () => {
+		const app = await startLazyApp({ bodyLimit: 1024 })
+		try {
+			const response = await postUntilAnswered(
+				`${app.baseUrl}/echo`,
+				'x'.repeat(64 * 1024),
+				// 4 MiB, well past the 1 MiB drained after a rejection.
+				64,
+				{ 'content-type': 'text/plain', 'transfer-encoding': 'chunked' }
+			)
+			expect(response.status).toBe(413)
+			expect(JSON.parse(response.body)).toMatchObject({ statusCode: 413 })
+			if (!isBun) expect(response.headers.connection).toBe('close')
+			await response.closed
+		} finally {
+			await app.close()
+		}
+	})
+
+	test('refuses a declared length over the limit with 413 and Connection: close, and closes the connection', async () => {
+		const app = await startLazyApp({ bodyLimit: 1024 })
+		try {
+			const response = await postUntilAnswered(
+				`${app.baseUrl}/echo`,
+				'x'.repeat(16 * 1024),
+				4,
+				{ 'content-length': String(1024 * 1024), 'content-type': 'text/plain' }
+			)
+			expect(response.status).toBe(413)
+			expect(JSON.parse(response.body)).toMatchObject({ statusCode: 413 })
+			if (!isBun) expect(response.headers.connection).toBe('close')
+			await response.closed
+		} finally {
+			await app.close()
+		}
+	})
+})

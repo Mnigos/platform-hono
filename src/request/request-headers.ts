@@ -1,6 +1,6 @@
 import type { Context } from 'hono'
 import { getBunServer } from '../helpers/bun-server'
-import type { RequestState } from './request-state-core'
+import { getCurrentRequest, type RequestState } from './request-state-core'
 import type { NodeSocketLike } from './socket-bridge'
 
 type Listener = (...args: unknown[]) => void
@@ -116,7 +116,7 @@ export function hasDuplicateContentType(
 	if (
 		!rawHeaders ||
 		incoming.headers['content-type'] === undefined ||
-		state.ctx.req.raw !== state.rawRequest
+		getCurrentRequest(state) !== state.rawRequest
 	)
 		return false
 	let count = 0

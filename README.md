@@ -414,9 +414,14 @@ Nest routes without Nest middleware, dynamic CORS, static assets, or other Hono
 middleware in front of them), `req.headers`, `req.ip`, `req.on`, `req.socket`
 (Node.js), `ctx.raw`, `ctx.res`, and `ctx.getHeaders()` come from an
 adapter-owned prototype instead of own properties: they read the same, but
-`Object.keys()`, object spread, and `JSON.stringify()` do not list them. After a body is parsed, `req.raw` is an unread copy
-of the request, created on first access, so consumers such as oRPC can still
-read the body.
+`Object.keys()`, object spread, and `JSON.stringify()` do not list them. After a body is parsed, or read to count it against
+the body limits, `req.raw` is an unread copy of the request with the exact
+body bytes, created on first access, so consumers such as oRPC can still read
+the body. Nest's request metadata (`req.query`, `req.headers`, `req.ip`, the
+method, URL and host name Nest reads) and CORS are read without creating it;
+Hono's `ctx.req.url`, `ctx.req.method` and `ctx.req.header()` create it in your
+own Hono middleware. A body is read once: a chunked body read to count it is
+parsed from the same bytes.
 
 `req.query` and form bodies are objects without a prototype, so keys such as
 `__proto__`, `constructor`, or `toString` are plain values and cannot shadow
