@@ -1,6 +1,6 @@
 // Raw keep-alive HTTP/1.1 load generator for bench/matrix.mjs. Each worker
-// thread runs this file with `workerData`, posts `ready`, waits for `start`,
-// and posts back its counts and a latency histogram.
+// thread runs this file with `workerData`, posts `ready`, waits for the shared
+// `endTime`, and posts back its counts and a latency histogram.
 import { connect } from 'node:net'
 import { isMainThread, parentPort, workerData } from 'node:worker_threads'
 
@@ -9,6 +9,7 @@ export const BUCKETS = 100_000 // 10 µs buckets up to 1 s, plus one overflow bu
 // Longest wait for one response (connect included) before it counts as failed.
 export const REQUEST_TIMEOUT_MS = 2000
 // Requests still in flight at the deadline get at most this long to finish.
+// They no longer count towards throughput or latency, only as errors.
 const DRAIN_MS = 1000
 const CR = 13
 const LF = 10
@@ -101,10 +102,11 @@ export function parseResponse(buffer, method, eof = false) {
 }
 
 // Runs requests on one socket, one in flight at a time, until `deadline`
-// passes. Every request ends exactly once: `onResponse(response, latencyMs)`
-// for a complete response, or `onError(reason)` for a connect failure, socket
-// error, timeout, malformed or truncated response. Resolves `'reconnect'`
-// when the server closed the connection cleanly before the deadline.
+// passes. Every request ends exactly once: `onResponse(response, latencyMs,
+// inWindow)` for a complete response, where `inWindow` tells whether it
+// completed by the deadline, or `onError(reason)` for a connect failure, socket
+// error, timeout, malformed or truncated response. Resolves `'reconnect'` when
+// the server closed the connection cleanly before the deadline.
 function runSocket({ deadline, method, port, request, stopAt }, handlers) {
 	return new Promise(resolve => {
 		const socket = connect({ host: '127.0.0.1', noDelay: true, port })
@@ -147,10 +149,11 @@ function runSocket({ deadline, method, port, request, stopAt }, handlers) {
 			}
 			pending = false
 			clearTimeout(timer)
-			handlers.onResponse(response, performance.now() - sentAt)
-			const more = performance.now() < deadline
-			if (more && !response.close) return send()
-			if (more) outcome = 'reconnect'
+			const now = performance.now()
+			const inWindow = now <= deadline
+			handlers.onResponse(response, now - sentAt, inWindow)
+			if (inWindow && !response.close) return send()
+			if (inWindow) outcome = 'reconnect'
 			socket.destroy()
 		}
 		arm()
@@ -172,21 +175,26 @@ function runSocket({ deadline, method, port, request, stopAt }, handlers) {
 	})
 }
 
-// Keeps `connections` sockets busy until `durationMs` passes, one request in
-// flight per socket, and records each response's latency. A socket the server
-// closes cleanly (`Connection: close`) is replaced; one that fails is not.
-function load({ connections, durationMs, method, port, request, status }) {
+// Keeps `connections` sockets busy until `endTime` (ms since the Unix epoch),
+// one request in flight per socket, and records the latency of each response
+// completed by then. Errors count even while draining, so a late failure is
+// not hidden. A socket the server closes cleanly (`Connection: close`) is
+// replaced; one that fails is not.
+function load({ connections, method, port, request, status }, endTime) {
 	const histogram = new Uint32Array(BUCKETS + 1)
-	const deadline = performance.now() + durationMs
+	const deadline = endTime - performance.timeOrigin
 	const totals = { count: 0, errors: 0 }
 	const handlers = {
 		onError: () => {
 			totals.errors++
 		},
-		onResponse: (response, latencyMs) => {
-			histogram[Math.min(BUCKETS, Math.floor((latencyMs * 1000) / BUCKET_US))]++
-			if (response.status === status) totals.count++
-			else totals.errors++
+		onResponse: (response, latencyMs, inWindow) => {
+			if (response.status !== status) totals.errors++
+			else if (inWindow) totals.count++
+			if (inWindow)
+				histogram[
+					Math.min(BUCKETS, Math.floor((latencyMs * 1000) / BUCKET_US))
+				]++
 		},
 	}
 	const socketOptions = {
@@ -224,11 +232,11 @@ export async function sendOnce(port, request, method) {
 	return response
 }
 
-// The worker reports `ready` once loaded and starts its load on `start`, so
-// the main thread can start every worker's clock together.
+// The worker reports `ready` once loaded and starts its load when it receives
+// `endTime`, so every worker stops at the same moment.
 if (!isMainThread) {
-	parentPort.once('message', async () => {
-		parentPort.postMessage(await load(workerData))
+	parentPort.once('message', async ({ endTime }) => {
+		parentPort.postMessage(await load(workerData, endTime))
 	})
 	parentPort.postMessage('ready')
 }
