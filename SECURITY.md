@@ -29,9 +29,13 @@ details in public discussions.
 - A duplicated `Content-Type` is rejected with `400` when the request may
   carry a body, or when a body parser still runs for it (a `HEAD` request
   with a JSON type). Requests without a body are not checked.
-- Two replies are sent before the body limits: a request that a security hook
-  rejects (`enableCsrfProtection()`), and the `503` of a `return503OnClosing`
-  shutdown. Neither reads or limits the body.
+- The adapter's first layer can answer a request before the body limits, any
+  middleware, or a mounted Hono app. It sends three replies, none of which
+  reads or limits the body, checked in this order:
+  - the rejection of a security hook (`enableCsrfProtection()`),
+  - the `503` of a `return503OnClosing` shutdown, which carries the headers of
+    the security hooks and static CORS,
+  - the answer to a preflight (`OPTIONS`) under static `enableCors()` options.
 - For every other request, body limits run before any middleware, route, or
   mounted Hono app, and run again for a request that middleware replaced
   before a Nest route or Nest middleware runs. A Hono handler or mounted Hono
