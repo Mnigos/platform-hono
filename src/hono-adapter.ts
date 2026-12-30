@@ -258,10 +258,7 @@ export class HonoAdapter extends AbstractHttpAdapter<
 			writeResponseHeader(ctx, name, value, true)
 	}
 
-	/**
-	 * Request metadata Nest reads (host filters, middleware exclusions, the
-	 * not-found handler), read without creating a lazy `ctx.req.raw`.
-	 */
+	/** Request metadata for Nest, read without creating a lazy `ctx.req.raw`. */
 	getRequestHostname(requestOrContext: Context['req'] | Context) {
 		const request =
 			'req' in requestOrContext ? requestOrContext.req : requestOrContext
