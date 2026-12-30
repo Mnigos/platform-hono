@@ -58,9 +58,12 @@ details in public discussions.
   with `Connection: close`. The rest of its body is read and thrown away, up
   to 64 MiB more and until 500 ms after the response, so a client still
   sending can read the response. Past either bound the request is destroyed.
-  A half-read body never stays on a kept-alive connection. Requests the
-  client pipelined behind the rejected one are dropped: they get no response
-  and never reach the app. A declared
+  A half-read body never stays on a kept-alive connection. When the body
+  limits that run before any middleware reject the request, requests the
+  client pipelined behind it are dropped: they get no response and never
+  reach the app. A rejection decided later, such as the parser limit of a
+  `Content-Type` that asynchronous middleware rewrote, does not stop a
+  pipelined request that already reached the app. A declared
   `Content-Length` above 64 MiB is refused unread, and the request is
   destroyed after the response. So is any body over its limit on HTTP/2,
   where only the stream ends, without `Connection: close`.
