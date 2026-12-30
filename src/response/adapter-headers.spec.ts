@@ -495,6 +495,185 @@ describe('adapter header buffer', () => {
 	})
 })
 
+describe('headers written after the response was finalized', () => {
+	test('never change a shared Response of a raw Hono handler', async () => {
+		const shared = new Response(null, { status: 204 })
+		const adapter = new HonoAdapter()
+		let request = 0
+		adapter.hono.use('*', async (ctx, next) => {
+			request += 1
+			await next()
+			adapter.setHeader(ctx, `x-request-${request}`, 'yes')
+			adapter.appendHeader(ctx, 'set-cookie', `request=${request}`)
+			adapter.appendHeader(ctx, 'set-cookie', 'second=1')
+		})
+		adapter.hono.get('/shared', () => shared)
+
+		const first = await adapter.hono.request('/shared')
+		const second = await adapter.hono.request('/shared')
+
+		expect(first.status).toBe(204)
+		expect(first.headers.get('x-request-1')).toBe('yes')
+		expect(second.headers.has('x-request-1')).toBe(false)
+		expect(second.headers.get('x-request-2')).toBe('yes')
+		expect(second.headers.getSetCookie()).toEqual(['request=2', 'second=1'])
+		expect([...shared.headers]).toEqual([])
+	})
+
+	test('are added to an immutable Response.redirect()', async () => {
+		const adapter = new HonoAdapter()
+		adapter.hono.use('*', async (ctx, next) => {
+			await next()
+			adapter.setHeader(ctx, 'x-late', 'set')
+			adapter.appendHeader(ctx, 'x-late', 'appended')
+		})
+		adapter.hono.get('/redirect', () =>
+			Response.redirect('http://example.test/next', 302)
+		)
+
+		const response = await adapter.hono.request('/redirect')
+
+		expect(response.status).toBe(302)
+		expect(response.headers.get('location')).toBe('http://example.test/next')
+		expect(response.headers.get('x-late')).toBe('set, appended')
+	})
+
+	test('reach the reply of the route that writes them after reply()', async () => {
+		const cancel = vi.fn()
+		const adapter = new HonoAdapter()
+		adapter.get('/late', (_req, ctx) => {
+			const body = new ReadableStream({
+				cancel,
+				start(controller) {
+					controller.enqueue(new TextEncoder().encode('streamed'))
+					controller.close()
+				},
+			})
+			adapter.reply(ctx, body)
+			adapter.setHeader(ctx, 'x-late', 'yes')
+		})
+
+		const response = await adapter.hono.request('/late')
+
+		expect(response.headers.get('x-late')).toBe('yes')
+		await expect(response.text()).resolves.toBe('streamed')
+		expect(cancel).not.toHaveBeenCalled()
+	})
+})
+
+describe('invalid headers written through the adapter', () => {
+	test.each([
+		['x-name', 'zażółć'],
+		['x-name', 'a\r\nx-injected: 1'],
+		['x-name', 'a\u0001b'],
+		['x name', 'value'],
+	])('throw where %j: %j is written', async (name, value) => {
+		const adapter = createSecuredAdapter()
+		const errors: unknown[] = []
+		adapter.get('/invalid', (_req, ctx) => {
+			for (const write of ['setHeader', 'appendHeader'] as const)
+				try {
+					adapter[write](ctx, name, value)
+				} catch (error) {
+					errors.push(error)
+				}
+			adapter.reply(ctx, { ok: true })
+		})
+
+		const response = await adapter.hono.request('/invalid')
+
+		expect(errors).toEqual([expect.any(TypeError), expect.any(TypeError)])
+		expect(response.status).toBe(200)
+		expectSecurityHeaders(response)
+	})
+})
+
+describe('bodies of responses replaced through ctx.res', () => {
+	/** An adapter with a streaming Nest route behind `middleware`. */
+	async function requestStream(
+		middleware: (ctx: Context, body: ReadableStream | null) => void
+	) {
+		const cancel = vi.fn()
+		const socket = new EventEmitter()
+		const listeners: number[] = []
+		const adapter = new HonoAdapter()
+		adapter.hono.use('*', async (ctx, next) => {
+			await next()
+			listeners.push(socket.listenerCount('close'))
+			middleware(ctx, ctx.res.body)
+			listeners.push(socket.listenerCount('close'))
+		})
+		adapter.get('/stream', (_req, ctx) => {
+			adapter.reply(ctx, new ReadableStream({ cancel }))
+		})
+		const response = await adapter.hono.request('/stream', undefined, {
+			incoming: Object.assign(new EventEmitter(), {
+				headers: {},
+				httpVersionMajor: 1,
+				socket,
+			}),
+			outgoing: new EventEmitter(),
+		})
+		return { cancel, listeners, response }
+	}
+
+	test.each([
+		[
+			'assigned over it',
+			(ctx: Context) => {
+				ctx.res = new Response('replaced')
+			},
+		],
+		[
+			'assigned after ctx.res = undefined',
+			(ctx: Context) => {
+				ctx.res = undefined
+				ctx.res = undefined
+				ctx.res = new Response('replaced')
+			},
+		],
+	])('are cancelled when a response is %s', async (_case, middleware) => {
+		const { cancel, listeners, response } = await requestStream(middleware)
+
+		expect(cancel).toHaveBeenCalledOnce()
+		expect(listeners).toEqual([1, 0])
+		await expect(response.text()).resolves.toBe('replaced')
+	})
+
+	test.each([
+		[
+			'the same body',
+			(ctx: Context, body: ReadableStream | null) => {
+				ctx.res = new Response(body, { headers: { 'x-copy': 'yes' } })
+			},
+		],
+		[
+			'the same body after ctx.res = undefined',
+			(ctx: Context, body: ReadableStream | null) => {
+				ctx.res = undefined
+				ctx.res = new Response(body)
+			},
+		],
+		[
+			'a body piped from it',
+			(ctx: Context, body: ReadableStream | null) => {
+				ctx.res = new Response(body?.pipeThrough(new TransformStream()))
+			},
+		],
+		[
+			'nothing but new headers',
+			(ctx: Context) => {
+				ctx.header('x-copy', 'yes')
+			},
+		],
+	])('are kept when the new response has %s', async (_case, middleware) => {
+		const { cancel, listeners } = await requestStream(middleware)
+
+		expect(cancel).not.toHaveBeenCalled()
+		expect(listeners).toEqual([1, 1])
+	})
+})
+
 describe('reply() for error bodies', () => {
 	test.each([
 		400, 401, 403, 404, 413, 500,

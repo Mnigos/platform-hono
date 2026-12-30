@@ -1,4 +1,11 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import {
+	mkdir,
+	mkdtemp,
+	rename,
+	rm,
+	symlink,
+	writeFile,
+} from 'node:fs/promises'
 import { request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -328,6 +335,48 @@ describe('static assets with an empty root', () => {
 			expect(linked.body).not.toContain(SECRET)
 		} finally {
 			await app.close()
+		}
+	})
+})
+
+describe('static assets with a symlinked root', () => {
+	test('follow the root to another release, and still block links out of it', async () => {
+		const directory = await mkdtemp(join(tmpdir(), 'hono-static-release-'))
+		const current = join(directory, 'current')
+		await writeFile(join(directory, 'secret.txt'), SECRET)
+		for (const release of ['r1', 'r2']) {
+			await mkdir(join(directory, release))
+			await writeFile(join(directory, release, 'file.txt'), release)
+			await symlink(
+				join(directory, 'secret.txt'),
+				join(directory, release, 'escape.txt')
+			)
+		}
+		await symlink(join(directory, 'r1'), current)
+		const app = await startApp(new HonoAdapter(), {}, nestApp => {
+			nestApp.useStaticAssets(current)
+		})
+		try {
+			const readRelease = async () => [
+				await get(app.baseUrl, '/file.txt'),
+				await get(app.baseUrl, '/escape.txt'),
+			]
+			expect(await readRelease()).toMatchObject([
+				{ body: 'r1', status: 200 },
+				{ status: 404 },
+			])
+
+			// As a deploy does: a new link renamed over the old one.
+			await symlink(join(directory, 'r2'), join(directory, 'next'))
+			await rename(join(directory, 'next'), current)
+
+			expect(await readRelease()).toMatchObject([
+				{ body: 'r2', status: 200 },
+				{ status: 404 },
+			])
+		} finally {
+			await app.close()
+			await rm(directory, { force: true, recursive: true })
 		}
 	})
 })

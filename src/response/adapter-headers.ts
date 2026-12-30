@@ -3,9 +3,10 @@ import {
 	type AdapterHeader,
 	getBufferedHeader,
 	getUntouchedTracking,
+	replaceResponseHeaders,
 	takeAdapterHeaders,
 } from './context-tracking'
-import { applyBufferedDefaults, copyResponse } from './vary'
+import { applyBufferedDefaults } from './vary'
 
 /**
  * Applies headers the adapter buffered while the context stayed untouched to
@@ -28,10 +29,7 @@ export function applyAdapterHeaders(
 	}
 	const headers = new Headers(response.headers)
 	applyBufferedDefaults(headers, buffered)
-	const copy = copyResponse(response, headers)
-	ctx.res = undefined
-	ctx.res = copy
-	return copy
+	return replaceResponseHeaders(ctx, response, headers)
 }
 
 /**

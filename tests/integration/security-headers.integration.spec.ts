@@ -82,6 +82,12 @@ class SecureController {
 		return { ok: true }
 	}
 
+	@Get('invalid-header')
+	invalidHeader(@Res({ passthrough: true }) ctx: Context) {
+		currentAdapter?.setHeader(ctx, 'x-name', 'zażółć')
+		return { ok: true }
+	}
+
 	@Get('bad')
 	bad() {
 		throw new BadRequestException('bad')
@@ -187,6 +193,14 @@ describe('security headers over HTTP', () => {
 		})
 	})
 
+	test('answers an invalid header value through the exception filter, with security headers', async () => {
+		const response = await fetchPath('/secure/invalid-header')
+
+		expect(response.status).toBe(500)
+		expectSecurityHeaders(response, '/secure/invalid-header')
+		await expect(response.json()).resolves.toMatchObject({ statusCode: 500 })
+	})
+
 	test('keeps both cookie sets and Vary when headers were drained before a foreign reply', async () => {
 		const response = await fetchPath('/secure/early')
 
@@ -231,6 +245,82 @@ describe('security headers over HTTP', () => {
 		expect(html.status).toBe(400)
 		expect(html.headers.get('content-type')).toBe('application/json')
 		await expect(html.json()).resolves.toMatchObject({ statusCode: 400 })
+	})
+})
+
+describe('headers written through the adapter over HTTP', () => {
+	const shared = new Response(null, { status: 204 })
+	let baseUrl: string
+	let app: Awaited<ReturnType<typeof startSecuredApp>>['app']
+
+	beforeAll(async () => {
+		const adapter = new HonoAdapter()
+		adapter.addSecurityHook((request, response: HookResponse) => {
+			// Buffered headers would already copy a raw handler's response.
+			if (request.path.startsWith('/late')) return
+			response.setHeader('x-content-type-options', 'nosniff')
+			response.setHeader('x-frame-options', 'SAMEORIGIN')
+			return
+		})
+		adapter.hono.use('/late/*', async (ctx, next) => {
+			await next()
+			adapter.setHeader(ctx, `x-late-${ctx.req.query('id')}`, 'yes')
+			adapter.appendHeader(ctx, 'x-late', 'yes')
+		})
+		adapter.hono.get('/late/shared', () => shared)
+		adapter.hono.get('/late/redirect', () =>
+			Response.redirect('http://example.test/late', 302)
+		)
+		app = await NestFactory.create(SecureModule, adapter, { logger: false })
+		app.enableCors({ origin: 'http://client.test' })
+		currentAdapter = adapter
+		await app.listen(0, '127.0.0.1')
+		baseUrl = await app.getUrl()
+	})
+
+	afterAll(async () => {
+		await app.close()
+	})
+
+	const fetchPath = (path: string) =>
+		fetch(`${baseUrl}${path}`, {
+			headers: { origin: 'http://client.test' },
+			redirect: 'manual',
+		})
+
+	test('an invalid value reaches the exception filter, whose reply keeps security headers and CORS', async () => {
+		const response = await fetchPath('/secure/invalid-header')
+
+		expect(response.status).toBe(500)
+		expectSecurityHeaders(response, '/secure/invalid-header')
+		expect(response.headers.get('access-control-allow-origin')).toBe(
+			'http://client.test'
+		)
+		await expect(response.json()).resolves.toEqual({
+			message: 'Internal server error',
+			statusCode: 500,
+		})
+	})
+
+	test('late headers do not leak through a shared Response', async () => {
+		const first = await fetchPath('/late/shared?id=1')
+		const second = await fetchPath('/late/shared?id=2')
+
+		expect(first.status).toBe(204)
+		expect(first.headers.get('x-late-1')).toBe('yes')
+		expect(second.status).toBe(204)
+		expect(second.headers.get('x-late-2')).toBe('yes')
+		expect(second.headers.has('x-late-1')).toBe(false)
+		expect(second.headers.get('x-late')).toBe('yes')
+	})
+
+	test('late headers are added to Response.redirect()', async () => {
+		const response = await fetchPath('/late/redirect?id=1')
+
+		expect(response.status).toBe(302)
+		expect(response.headers.get('location')).toBe('http://example.test/late')
+		expect(response.headers.get('x-late-1')).toBe('yes')
+		expect(response.headers.get('x-late')).toBe('yes')
 	})
 })
 
