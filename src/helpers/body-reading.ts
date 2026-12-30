@@ -245,9 +245,10 @@ interface Cancelable {
 }
 
 /**
- * Starts cancelling a rejected Fetch body, without waiting for it. The body
- * of a request something cloned is one of two branches, and cancelling it
- * settles only once the clone's body is cancelled or read too, which may
+ * Starts cancelling a Fetch body nothing will read (of a rejected request, or
+ * of the response to a `HEAD` request), without waiting for it. The body of a
+ * request or response something cloned is one of two branches, and cancelling
+ * it settles only once the clone's body is cancelled or read too, which may
  * never happen.
  */
 export function cancelBody(body: Cancelable | null) {

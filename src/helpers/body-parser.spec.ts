@@ -468,10 +468,16 @@ describe('body parser helpers', () => {
 		).rejects.toBeInstanceOf(PayloadTooLargeException)
 	})
 
-	test('uses unknown size in parser limit errors without content length', async () => {
+	test.each<[string, Record<string, string>]>([
+		['without a Content-Length', {}],
+		[
+			'with a Content-Length the server did not frame',
+			{ 'content-length': '1' },
+		],
+	])('uses unknown size in parser limit errors %s', async (_case, headers) => {
 		const ctx = createContext({
-			bodyText: 'hello',
-			headers: { 'content-type': 'text/plain' },
+			bodyText: '123456789',
+			headers: { 'content-type': 'text/plain', ...headers },
 		})
 
 		await expect(

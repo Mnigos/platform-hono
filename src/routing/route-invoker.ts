@@ -1,5 +1,6 @@
 import type { RequestHandler } from '@nestjs/common/interfaces/http/http-server.interface'
 import type { Context, MiddlewareHandler } from 'hono'
+import { cancelBody } from '../helpers/body-reading'
 import {
 	finalizeResponse,
 	getFinalizedResponse,
@@ -45,7 +46,7 @@ async function finalizeHeadResponse(
 			sseStream.once('close', resolve)
 			sseStream.destroy()
 		})
-	} else await finalized.body?.cancel().catch(() => undefined)
+	} else cancelBody(finalized.body)
 	return finalizeResponse(
 		ctx,
 		new Response(null, {
