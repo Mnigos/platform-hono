@@ -14,6 +14,7 @@ import { hasTrustedFraming } from '../request/request-state'
 import {
 	getCurrentRequestHeader,
 	getExistingState,
+	replaceRawRequest,
 } from '../request/request-state-core'
 import {
 	createMultipartLimitScanner,
@@ -187,18 +188,24 @@ async function readBodyWithinLimit(
 		chunks.push(value)
 	}
 
-	ctx.req.raw = new Request(rawRequest.url, {
-		body: new ReadableStream({
-			start(controller) {
-				for (const chunk of chunks) controller.enqueue(chunk)
-				controller.close()
-			},
-		}),
-		duplex: 'half',
-		headers: rawRequest.headers,
-		method: rawRequest.method,
-		signal: rawRequest.signal,
-	} as RequestInit & { duplex: 'half' })
+	// The adapter's own unread copy, not a replacement by middleware: a body
+	// parsed before still describes it.
+	replaceRawRequest(
+		ctx,
+		() =>
+			new Request(rawRequest.url, {
+				body: new ReadableStream({
+					start(controller) {
+						for (const chunk of chunks) controller.enqueue(chunk)
+						controller.close()
+					},
+				}),
+				duplex: 'half',
+				headers: rawRequest.headers,
+				method: rawRequest.method,
+				signal: rawRequest.signal,
+			} as RequestInit & { duplex: 'half' })
+	)
 }
 
 async function enforceIncomingBodyLimit(

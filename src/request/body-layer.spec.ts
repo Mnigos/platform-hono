@@ -896,6 +896,94 @@ describe('body layer', () => {
 		expect((await postText(adapter, body)).status).toBe(status)
 	})
 
+	test.each([
+		['a counted', false],
+		['a Content-Length framed Node.js', true],
+	])('keeps the early parsed body of %s request when middleware rewrites its Content-Type in place', async (_label, isNode) => {
+		const rewritten = 'application/json; charset=utf-8'
+		const adapter = createEchoAdapter({}, a => {
+			a.useBodyParser('json', true, { limit: 100 })
+			a.hono.use('*', async (ctx, next) => {
+				ctx.req.raw.headers.set('content-type', rewritten)
+				await next()
+			})
+		})
+		adapter.initHttpServer({})
+		adapter.post('/inspect', async (req, ctx) => {
+			const nestReq = getNestHonoRequest(req)
+			adapter.reply(ctx, {
+				body: nestReq.body,
+				rawBody: nestReq.rawBody?.toString('utf8'),
+				// Read before `ctx.req.raw` creates the unread copy.
+				type: nestReq.headers?.['content-type'],
+				unread: await ctx.req.raw.text(),
+				unreadType: ctx.req.raw.headers.get('content-type'),
+			})
+		})
+		const send = (body: string) => {
+			const headers = {
+				'content-type': 'application/json',
+				...(isNode && { 'content-length': `${body.length}` }),
+			}
+			return isNode
+				? sendNodeRequest(adapter, { body, headers, path: '/inspect' })
+				: adapter.hono.request('/inspect', { body, headers, method: 'POST' })
+		}
+
+		const small = await send('{"a":1}')
+		const large = await send(JSON.stringify({ text: 'x'.repeat(100) }))
+
+		expect(small.status).toBe(200)
+		await expect(small.json()).resolves.toEqual({
+			body: { a: 1 },
+			rawBody: '{"a":1}',
+			type: rewritten,
+			unread: '{"a":1}',
+			unreadType: rewritten,
+		})
+		expect(large.status).toBe(413)
+	})
+
+	test('enforces the lower limit of a rewritten Content-Type on an early parsed body', async () => {
+		const adapter = createEchoAdapter({}, a => {
+			a.useBodyParser('json', true, { limit: 100 })
+			a.useBodyParser('text', false, { limit: 4 })
+			a.hono.use('/echo', async (ctx, next) => {
+				ctx.req.raw.headers.set('content-type', 'text/plain')
+				await next()
+			})
+		})
+		adapter.initHttpServer({})
+
+		const large = await postText(adapter, '{"a":1}', 'application/json')
+		const small = await postText(adapter, '{}', 'application/json')
+
+		expect(large.status).toBe(413)
+		await expect(small.json()).resolves.toEqual({ body: {}, rawBody: '{}' })
+	})
+
+	test('drops the early parsed body of a request middleware replaced under a new Content-Type', async () => {
+		const adapter = createEchoAdapter({}, a => {
+			a.useBodyParser('json', true, { limit: 100 })
+			a.hono.use('/echo', async (ctx, next) => {
+				ctx.req.raw = new Request(ctx.req.raw.url, {
+					body: '{"replaced":true}',
+					headers: { 'content-type': 'application/json; charset=utf-8' },
+					method: 'POST',
+				})
+				await next()
+			})
+		})
+		adapter.initHttpServer({})
+
+		const response = await postText(adapter, '{"a":1}', 'application/json')
+
+		await expect(response.json()).resolves.toEqual({
+			body: { replaced: true },
+			rawBody: '{"replaced":true}',
+		})
+	})
+
 	test('scans a body rewritten to multipart that no parser reads', async () => {
 		const adapter = createEchoAdapter({ multipartLimits: { files: 0 } }, a => {
 			a.hono.use('*', async (ctx, next) => {
