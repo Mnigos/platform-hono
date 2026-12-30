@@ -25,7 +25,6 @@ const DEFAULT_METHODS = 'GET,HEAD,PUT,POST,DELETE,PATCH'
 const ORIGIN_VARY = 'Origin'
 const PREFLIGHT_VARY = 'Origin, Access-Control-Request-Headers'
 const REQUEST_HEADERS_VARY = 'Access-Control-Request-Headers'
-const LIST_SEPARATOR = /\s*,\s*/
 
 function joinCorsList(value?: string | string[]) {
 	const list = normalizeCorsList(value)
@@ -144,13 +143,21 @@ export class StaticCors {
 		return origin && isAllowedOrigin(origin, allowedOrigin) ? origin : undefined
 	}
 
-	/** `Access-Control-Request-Headers` as Hono's `cors()` reflects it. */
+	/**
+	 * `Access-Control-Request-Headers` as Hono's `cors()` reflects it. Hono
+	 * splits it by a regular expression with whitespace on both sides of the
+	 * comma, which takes quadratic time on a long run of spaces.
+	 */
 	private getRequestedHeaders(ctx: Context) {
 		const requested = getCurrentRequestHeader(
 			ctx,
 			'access-control-request-headers'
 		)
-		return requested ? requested.split(LIST_SEPARATOR).join(',') : undefined
+		if (!requested) return
+		return requested
+			.split(',')
+			.map(part => part.trim())
+			.join(',')
 	}
 
 	private getPreflightVary(hasAllowHeaders: boolean) {

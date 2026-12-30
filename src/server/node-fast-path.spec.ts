@@ -252,6 +252,7 @@ describe('Node listener selection', () => {
 				headers: { host: 'localhost', 'transfer-encoding': 'chunked' },
 			},
 		},
+		{ name: 'rawBody', change: { rawBody: Buffer.from('body') } },
 		{ name: 'missing Host', change: { headers: {} } },
 		{ name: 'normalized Host', change: { headers: { host: 'LOCALHOST' } } },
 	])('passes $name to the existing listener unchanged', ({ change }) => {

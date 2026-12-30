@@ -289,6 +289,38 @@ describe('static CORS in the request layer', () => {
 		await expect(response.text()).resolves.toBe('')
 	})
 
+	test('reflects the requested headers without spaces around commas', async () => {
+		const adapter = createStaticAdapter(() => undefined)
+
+		const response = await adapter.hono.request('/resource', {
+			headers: {
+				'access-control-request-headers': 'a, b ,  c',
+				origin: ORIGIN,
+			},
+			method: 'OPTIONS',
+		})
+
+		expect(response.headers.get('access-control-allow-headers')).toBe('a,b,c')
+	})
+
+	test('reflects a long run of spaces in linear time', async () => {
+		const adapter = createStaticAdapter(() => undefined)
+		const requested = `a${' '.repeat(100_000)}b`
+
+		const start = performance.now()
+		const response = await adapter.hono.request('/resource', {
+			headers: {
+				'access-control-request-headers': requested,
+				origin: ORIGIN,
+			},
+			method: 'OPTIONS',
+		})
+
+		// Splitting on `/\s*,\s*/` takes seconds for this value.
+		expect(performance.now() - start).toBeLessThan(500)
+		expect(response.headers.get('access-control-allow-headers')).toBe(requested)
+	})
+
 	test('puts CORS headers on the not-found response', async () => {
 		const adapter = createStaticAdapter(() => undefined)
 

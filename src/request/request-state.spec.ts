@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events'
 import { RequestMethod } from '@nestjs/common'
 import { Hono } from 'hono'
 import { HonoRequest } from 'hono/request'
+import { createNodeServerRequest } from '../../tests/fixtures/node-server-request'
 import { getNestHonoRequest } from '../helpers/request'
 import { HonoAdapter } from '../hono-adapter'
 import { getRequestState } from './request-state'
@@ -37,6 +38,32 @@ describe('request state caching', () => {
 			headers: { 'x-forwarded-for': '203.0.113.1, 10.0.0.1' },
 		})
 		expect(response.status).toBe(200)
+	})
+
+	test('reads req.headers of the request itself when it is passed with other Node bindings', async () => {
+		const createIncoming = (name: string) => ({
+			headers: { host: 'localhost', 'x-name': name },
+			httpVersionMajor: 1,
+			method: 'GET',
+			rawHeaders: ['Host', 'localhost', 'X-Name', name],
+			url: '/headers',
+		})
+		const adapter = new HonoAdapter()
+		// A security hook reads them before anything created Fetch headers.
+		const seen: unknown[] = []
+		adapter.addSecurityHook(request => {
+			seen.push(getNestHonoRequest(request).headers?.['x-name'])
+			return
+		})
+		adapter.get('/headers', (_req, ctx) => ctx.text('ok'))
+		const own = createIncoming('own')
+
+		for (const incoming of [own, createIncoming('other')])
+			await adapter.hono.request(createNodeServerRequest(own), undefined, {
+				incoming,
+			})
+
+		expect(seen).toEqual(['own', 'own'])
 	})
 
 	test('preserves a Nest middleware parameter mutation in the handler', async () => {

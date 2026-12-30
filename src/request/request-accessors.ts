@@ -6,7 +6,7 @@ import {
 	observeResponseReads,
 } from '../response/context-tracking'
 import { getResponseHeaders, getSseBridge } from '../response/sse-bridge'
-import { hasFetchHeaders } from '../server/node-internals'
+import { hasFetchHeaders, ownsIncoming } from '../server/node-internals'
 import {
 	defineValue,
 	getCurrentRequest,
@@ -74,18 +74,21 @@ function fromHeaderJson(json: Record<string, string | string[]>) {
  * `req.headers`: `Object.fromEntries()` of the current request's Fetch
  * headers. For the server's own request it is built from Node's raw headers
  * or Bun's header object instead, without creating Fetch headers (Node) or
- * iterating them (Bun). Node's raw headers are read only while the request's
- * Fetch headers do not exist yet, since middleware may edit those in place.
+ * iterating them (Bun). Node's raw headers are read only for the request
+ * `@hono/node-server` created for this `incoming`, and only while its Fetch
+ * headers do not exist yet, since middleware may edit those in place (see
+ * `readCurrentHeader`).
  */
 function readHeaderRecord(state: RequestState, source: Request) {
 	if (source === state.rawRequest) {
-		const rawHeaders = state.incoming?.rawHeaders
-		if (rawHeaders) {
-			if (!hasFetchHeaders(source)) return fromRawHeaders(rawHeaders)
+		const { incoming } = state
+		if (incoming?.rawHeaders) {
+			if (ownsIncoming(source, incoming) && !hasFetchHeaders(source))
+				return fromRawHeaders(incoming.rawHeaders)
 			return Object.fromEntries(source.headers)
 		}
 		const headers = source.headers as JsonHeaders
-		if (!state.incoming && typeof headers.toJSON === 'function') {
+		if (!incoming && typeof headers.toJSON === 'function') {
 			const record = fromHeaderJson(headers.toJSON())
 			if (record) return record
 		}
