@@ -17,8 +17,8 @@ const IPV4_WITH_PORT_REGEX = /^(.*):(\d+)$/
  * Returns the direct socket peer unless explicitly configured to trust a proxy
  * header. Direct client-supplied forwarding headers are ignored by default.
  * The configured headers are tried in order: one that is missing or malformed
- * (an empty or invalid hop slot, an unterminated quoted string) is skipped
- * for the next one, and the direct peer is used when none yields an address.
+ * at the trusted hop (an empty or invalid entry) is skipped for the next one,
+ * and the direct peer is used when none yields an address.
  */
 export function extractClientIp(
 	ctx: Context,
@@ -60,14 +60,19 @@ function getDirectClientIp(ctx: Context, rawRequest: Request) {
 	}
 }
 
+/** Splits at every `separator`, keeping empty parts, which take a hop slot. */
+function splitPlainList(value: string, separator: ',' | ';') {
+	return value.split(separator).map(part => part.trim())
+}
+
 /**
- * Splits a header value at `separator` outside quoted strings (RFC 9110
+ * Splits a `Forwarded` value at `separator` outside quoted strings (RFC 9110
  * `quoted-string`, with `\` escapes), trimming each part. Empty parts are
- * kept, so they still take their hop slot. A quoted string left open at the
- * end makes the whole value malformed: `undefined`, so no hop is taken from
- * it.
+ * kept, so they still take their hop slot. When a quoted string is left open
+ * at the end, quotes do not count: a client can send a lone `"`, and the
+ * entries trusted proxies appended after it must stay entries of their own.
  */
-function splitHeaderList(value: string, separator: ',' | ';') {
+function splitQuotedList(value: string, separator: ',' | ';') {
 	const parts: string[] = []
 	const separatorCode = separator.charCodeAt(0)
 	let start = 0
@@ -83,7 +88,7 @@ function splitHeaderList(value: string, separator: ',' | ';') {
 			start = index + 1
 		}
 	}
-	if (quoted) return
+	if (quoted) return splitPlainList(value, separator)
 	parts.push(value.slice(start).trim())
 	return parts
 }
@@ -97,7 +102,7 @@ function unquote(value: string) {
 
 /** The `for=` parameter of one RFC 7239 `Forwarded` element. */
 function getForwardedFor(element: string) {
-	for (const pair of splitHeaderList(element, ';') ?? []) {
+	for (const pair of splitQuotedList(element, ';')) {
 		const equals = pair.indexOf('=')
 		if (equals === -1 || pair.slice(0, equals).trim().toLowerCase() !== 'for')
 			continue
@@ -107,9 +112,10 @@ function getForwardedFor(element: string) {
 
 /**
  * The client address `trustedHops` from the end of a proxy header. The hop
- * slot is taken as it is: an empty or malformed slot, or a malformed header,
- * yields no address, so the next configured header or the direct peer is used
- * instead of a client-supplied value further left.
+ * slot is taken as it is: an empty or malformed slot yields no address, so
+ * the next configured header or the direct peer is used instead of a
+ * client-supplied value further left. Only `Forwarded` has quoted strings;
+ * every other header, such as `X-Forwarded-For`, is a plain comma list.
  */
 function parseClientIpHeader(
 	headerName: string,
@@ -117,13 +123,12 @@ function parseClientIpHeader(
 	trustedHops: number
 ) {
 	if (!headerValue) return
-	const trustedValue = splitHeaderList(headerValue, ',')?.at(-trustedHops)
-	if (!trustedValue) return
-
-	if (headerName === 'forwarded')
-		return normalizeIpAddress(getForwardedFor(trustedValue))
-
-	return normalizeIpAddress(unquote(trustedValue))
+	if (headerName === 'forwarded') {
+		const element = splitQuotedList(headerValue, ',').at(-trustedHops)
+		return element ? normalizeIpAddress(getForwardedFor(element)) : undefined
+	}
+	const entry = splitPlainList(headerValue, ',').at(-trustedHops)
+	return entry ? normalizeIpAddress(unquote(entry)) : undefined
 }
 
 function normalizeIpAddress(value?: string) {

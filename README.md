@@ -166,7 +166,8 @@ response, such as `Accept-Encoding`, are kept.
 `app.useStaticAssets()` serves files with `@hono/node-server`'s
 `serveStatic()`. Every file is checked before it is opened: a path, directory
 index file, or precompressed sidecar (`.br`, `.zst`, `.gz`) that resolves
-outside the asset root, also through a symlink, is not served.
+outside the asset root, also through a symlink, is not served. The root itself
+may be a symlink that a deploy points at another directory.
 
 Dotfiles follow Express `serve-static`'s `dotfiles` option. The default,
 `'ignore'`, treats them as not found; `'deny'` answers `403`; `'allow'`
@@ -347,10 +348,10 @@ proxy mode, `req.ip` comes from the direct socket connection when available.
 The rightmost forwarded address is used, which is safe for a trusted proxy that
 appends the connecting client address. Each comma-separated entry is one hop,
 empty entries included, and commas or semicolons inside quoted `Forwarded`
-values do not split it. When the selected entry is empty or not an IP address,
-or a quoted `Forwarded` value is never closed, the header is skipped: the next
-configured header is tried, and `req.ip` falls back to the direct connection
-when none yields an address.
+values do not split it. When a quote in `Forwarded` is never closed, every
+comma splits it, as in the other headers. When the selected entry is empty or
+not an IP address, the header is skipped: the next configured header is tried,
+and `req.ip` falls back to the direct connection when none yields an address.
 
 To restrict the accepted headers:
 

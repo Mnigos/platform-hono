@@ -1,4 +1,6 @@
+import { validateHeaderName, validateHeaderValue } from 'node:http'
 import type { Context } from 'hono'
+import { cancelSupersededBody } from './superseded-body'
 import {
 	applyBufferedDefaults,
 	copyResponse,
@@ -27,6 +29,8 @@ export interface ContextTracking {
 	 */
 	responseCleared?: boolean
 	statusCode?: number
+	/** The response `ctx.res = undefined` cleared, until the next one is set. */
+	superseded?: Response
 	touched: boolean
 }
 
@@ -87,8 +91,25 @@ function storeWithDefaults(ctx: Context, buffered: readonly AdapterHeader[]) {
 	const response = ctx.res
 	const headers = new Headers(response.headers)
 	applyBufferedDefaults(headers, buffered)
+	replaceResponseHeaders(ctx, response, headers)
+}
+
+/**
+ * Stores a copy of the context's `response` with `headers` in its place, as
+ * it is, and returns the copy. The body moves to the copy, so it is not
+ * cancelled as a superseded one.
+ */
+export function replaceResponseHeaders(
+	ctx: Context,
+	response: Response,
+	headers: Headers
+) {
+	const copy = copyResponse(response, headers)
 	ctx.res = undefined
-	ctx.res = copyResponse(response, headers)
+	const tracking = (ctx as TrackedContext)[CONTEXT_TRACKING]
+	if (tracking) tracking.superseded = undefined
+	ctx.res = copy
+	return copy
 }
 
 const APPEND = { append: true }
@@ -116,7 +137,8 @@ function withContextHeaders(response: Response, context: Headers) {
  * `mergeContextHeaders`). After `ctx.res = undefined` the next response is
  * stored as it is, as Hono does, and headers still buffered are dropped, so
  * they do not reappear on the replacement. The adapter's own resets take the
- * buffer first (see `finalizeResponse`).
+ * buffer first (see `finalizeResponse`). The unread body of a replaced
+ * response is cancelled, unless the new response reuses it.
  */
 function setResponse(
 	ctx: TrackedContext,
@@ -127,19 +149,24 @@ function setResponse(
 	const tracking = ctx[CONTEXT_TRACKING]
 	if (!tracking) return set.call(ctx, value)
 	if (value === undefined) {
+		if (ctx.finalized && !tracking.responseCleared)
+			tracking.superseded = get.call(ctx)
 		tracking.responseCleared = true
 		tracking.adapterHeaders = undefined
 		return set.call(ctx, value)
 	}
-	const cleared = tracking.responseCleared
-	if (cleared) tracking.responseCleared = false
-	if (
-		cleared ||
-		!(value instanceof Response) ||
-		!(tracking.touched || ctx.finalized)
-	)
+	if (tracking.responseCleared) {
+		const { superseded } = tracking
+		tracking.responseCleared = false
+		tracking.superseded = undefined
+		if (superseded && value instanceof Response)
+			cancelSupersededBody(superseded, value)
+		return set.call(ctx, value)
+	}
+	if (!(value instanceof Response && (tracking.touched || ctx.finalized)))
 		return set.call(ctx, value)
 	const previous = get.call(ctx)
+	cancelSupersededBody(previous, value)
 	set.call(ctx, undefined)
 	set.call(
 		ctx,
@@ -262,7 +289,9 @@ function removeBufferedHeader(headers: AdapterHeader[], name: string) {
  * Records a header the adapter writes (`value` `undefined` removes it) while
  * the context is untouched and returns `true`, or returns `false`, without
  * recording anything, once it was touched: the caller then writes to Hono's
- * store itself.
+ * store itself. An invalid name or value throws here, in the handler or hook
+ * that wrote it, as writing to `Headers` would: buffered, it would only fail
+ * when the finished response is sent, past Nest's exception filters.
  */
 export function bufferAdapterHeader(
 	ctx: Context,
@@ -270,6 +299,10 @@ export function bufferAdapterHeader(
 	value: string | undefined,
 	append = false
 ) {
+	if (value !== undefined) {
+		validateHeaderName(name)
+		validateHeaderValue(name, value)
+	}
 	const tracking = getUntouchedTracking(ctx)
 	if (!tracking) return false
 	const key = name.toLowerCase()

@@ -102,7 +102,8 @@ function isInside(path: string, root: string) {
 
 /**
  * The asset root, resolved lexically once and through symlinks on first
- * use, inside a request.
+ * use, inside a request, and again when a file is not inside it: a deploy may
+ * point a symlinked root (`/app/current`) at another directory.
  */
 class StaticRoot {
 	readonly path: string
@@ -124,7 +125,12 @@ class StaticRoot {
 			// The resolved root: `realpath('')` fails, while `''` means the
 			// working directory.
 			this.realPath ??= await realpath(this.resolvedPath)
-			return isInside(await realpath(path), this.realPath)
+			const file = await realpath(path)
+			if (isInside(file, this.realPath)) return true
+			const current = await realpath(this.resolvedPath)
+			if (current === this.realPath) return false
+			this.realPath = current
+			return isInside(file, current)
 		} catch {
 			return false
 		}

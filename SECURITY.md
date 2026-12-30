@@ -71,6 +71,8 @@ details in public discussions.
   sidecar `serveStatic()` could pick for the accepted encodings is checked,
   and the check and `serveStatic()` resolve the request path once, through
   one `rewriteRequestPath` call.
+  A symlinked root is resolved again when a file is not inside the directory
+  it pointed at before, so a deploy can switch it.
   The check and the read are separate file system operations, so the
   adapter trusts the asset directory not to change between them: keep it
   read-only to the application and free of links created at runtime.
@@ -78,10 +80,12 @@ details in public discussions.
   a comma is not used for the request host name; the request URL's host name
   is used instead.
 - With `trustProxy`, an empty or malformed entry at the selected hop of a
-  forwarded header, or a quoted `Forwarded` value that is never closed,
-  rejects that header instead of using an entry further left: the next
-  configured proxy header is tried, then the direct connection. Quoted
-  `Forwarded` values are parsed as quoted strings.
+  forwarded header rejects that header instead of using an entry further
+  left: the next configured proxy header is tried, then the direct
+  connection. Quoted `Forwarded` values are parsed as quoted strings while
+  every quote is closed. Otherwise, and in every other header
+  (`X-Forwarded-For` has no quoting), each comma ends an entry, so a client
+  that sends a lone `"` cannot hide the entry its proxy appends.
 
 Responses the server sends before a Hono context exists (the Node.js request
 target `400`, the Bun URL `400`, Bun's `500` error handler, and Bun's own 413

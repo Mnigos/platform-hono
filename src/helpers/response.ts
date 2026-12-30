@@ -6,6 +6,7 @@ import {
 	drainAdapterHeaders,
 	getBufferedHeader,
 	isTrackedContext,
+	replaceResponseHeaders,
 	takeAdapterHeaders,
 } from '../response/context-tracking'
 import { buildDirectResponse } from '../response/direct-response'
@@ -16,6 +17,7 @@ import {
 	createStreamResponse,
 	getClientSocket,
 } from '../response/stream-response'
+import { cancelSupersededBody } from '../response/superseded-body'
 import { withLightweightResponse } from '../server/node-response'
 
 /**
@@ -70,17 +72,6 @@ function storeForeignResponse(ctx: Context, response: Response) {
 	if (!isTrackedContext(ctx)) materializeContextResponse(ctx)
 	ctx.res = response
 	return ctx.res
-}
-
-/**
- * Cancels the unread stream of a response that a new one replaced before it
- * was sent, so its client-disconnect listeners on a keep-alive socket are
- * removed instead of waiting for the socket to close.
- */
-function cancelSupersededBody(previous: Response, current: Response) {
-	const { body } = previous
-	if (!body || body === current.body || body.locked) return
-	body.cancel().catch(() => undefined)
 }
 
 /**
@@ -208,11 +199,29 @@ function createBufferResponse(ctx: Context, body: Buffer) {
 const contextsWithHeaders = new WeakSet<Context>()
 
 /**
- * Records that response headers were set through the adapter, so object
- * replies read the `Content-Type` before serializing instead of after.
+ * Writes a header set through the adapter once the context was touched, and
+ * records it, so object replies read the `Content-Type` before serializing
+ * instead of after. A finalized response is never changed in place: a raw
+ * Hono handler may return one shared between requests, or one with immutable
+ * headers (`Response.redirect()`). A copy with the header replaces it.
  */
-export function markResponseHeadersSet(ctx: Context) {
+export function writeResponseHeader(
+	ctx: Context,
+	name: string,
+	value: string,
+	append: boolean
+) {
 	contextsWithHeaders.add(ctx)
+	const response = ctx.res
+	const headers = ctx.finalized
+		? new Headers(response.headers)
+		: response.headers
+	if (append) headers.append(name, value)
+	else headers.set(name, value)
+	if (!ctx.finalized) return
+	const copy = replaceResponseHeaders(ctx, response, headers)
+	const finalized = (ctx as FinalizableContext)[FINALIZED_RESPONSE]
+	if (finalized?.response === response) finalized.response = copy
 }
 
 function usesJsonBody(contentType: string | null) {

@@ -19,7 +19,7 @@ import {
 	finalizeResponse,
 	getFinalizedResponse,
 	isJsonContentType,
-	markResponseHeadersSet,
+	writeResponseHeader,
 } from './helpers/response'
 import {
 	registerStaticAssets,
@@ -253,15 +253,13 @@ export class HonoAdapter extends AbstractHttpAdapter<
 
 	/** Buffered while the context is untouched (see `bufferAdapterHeader`). */
 	setHeader(ctx: Context, name: string, value: string) {
-		if (bufferAdapterHeader(ctx, name, value)) return
-		markResponseHeadersSet(ctx)
-		ctx.res.headers.set(name, value)
+		if (!bufferAdapterHeader(ctx, name, value))
+			writeResponseHeader(ctx, name, value, false)
 	}
 
 	appendHeader(ctx: Context, name: string, value: string) {
-		if (bufferAdapterHeader(ctx, name, value, true)) return
-		markResponseHeadersSet(ctx)
-		ctx.res.headers.append(name, value)
+		if (!bufferAdapterHeader(ctx, name, value, true))
+			writeResponseHeader(ctx, name, value, true)
 	}
 
 	getRequestHostname(requestOrContext: Context['req'] | Context) {

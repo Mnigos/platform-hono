@@ -155,7 +155,36 @@ describe('client IP extraction', () => {
 		).toBe('192.0.2.20')
 	})
 
-	test('rejects a Forwarded header with an unterminated quoted string', () => {
+	test.each([
+		['x-forwarded-for', '", 203.0.113.7'],
+		['forwarded', 'for=", for=203.0.113.7'],
+		['forwarded', 'for=", for="203.0.113.7:4711";by="203.0.113.8"'],
+		['forwarded', 'for="a\\, for=203.0.113.7;proto=https'],
+	])('reads the entry the proxy appended to a client %s with an unterminated quote: %s', (header, value) => {
+		const ctx = createContext({ [header]: value }, '127.0.0.1')
+
+		expect(extractClientIp(ctx, { trustProxy: { headers: [header] } })).toBe(
+			'203.0.113.7'
+		)
+	})
+
+	test('does not fall back to a client X-Forwarded-For for a Forwarded with an unterminated quote', () => {
+		const ctx = createContext(
+			{
+				forwarded: 'for=", for=203.0.113.7',
+				'x-forwarded-for': '10.9.9.9',
+			},
+			'127.0.0.1'
+		)
+
+		expect(
+			extractClientIp(ctx, {
+				trustProxy: { headers: ['forwarded', 'x-forwarded-for'] },
+			})
+		).toBe('203.0.113.7')
+	})
+
+	test('skips a Forwarded entry whose own value has an unterminated quote', () => {
 		const forwarded = 'for=203.0.113.9, for="198.51.100.1, for=192.0.2.5'
 		const ctx = createContext({ forwarded }, '192.0.2.20')
 		const withFallback = createContext(
