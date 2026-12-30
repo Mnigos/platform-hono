@@ -103,4 +103,42 @@ describe('Hono routes mounted on the adapter instance', () => {
 			await app.close()
 		}
 	})
+
+	test.each([
+		['/redirect', 302, '/target'],
+		['/native-redirect', 307, 'http://example.test/target'],
+		['/empty', 204, null],
+		['/unchanged', 304, null],
+	])('keep the empty reply of %s behind app.use() middleware', async (path, status, location) => {
+		const adapter = new HonoAdapter()
+		const app = await startApp(adapter, {}, async nestApp => {
+			nestApp.use((_req: unknown, _res: unknown, next: () => void) => next())
+			await nestApp.init()
+			const subApp = new Hono()
+			subApp.use(async (ctx, next) => {
+				ctx.header('x-mounted', 'yes')
+				await next()
+			})
+			subApp.get('/redirect', ctx => ctx.redirect('/target', 302))
+			subApp.get('/native-redirect', () =>
+				Response.redirect('http://example.test/target', 307)
+			)
+			subApp.get('/empty', ctx => ctx.body(null, 204))
+			subApp.get('/unchanged', ctx => ctx.body(null, 304))
+			adapter.getInstance().route('/mounted', subApp)
+		})
+
+		try {
+			const response = await fetch(`${app.baseUrl}/mounted${path}`, {
+				redirect: 'manual',
+			})
+
+			expect(response.status).toBe(status)
+			expect(response.headers.get('location')).toBe(location)
+			expect(response.headers.get('x-mounted')).toBe('yes')
+			await expect(response.text()).resolves.toBe('')
+		} finally {
+			await app.close()
+		}
+	})
 })

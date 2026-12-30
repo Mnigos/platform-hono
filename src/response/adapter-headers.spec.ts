@@ -538,6 +538,33 @@ describe('headers written after the response was finalized', () => {
 		expect(response.headers.get('x-late')).toBe('set, appended')
 	})
 
+	test.each([
+		[
+			'locked',
+			(response: Response) => {
+				response.body?.getReader()
+			},
+		],
+		['used', (response: Response) => response.text()],
+	])('are ignored once the body is %s', async (_state, consume) => {
+		const adapter = new HonoAdapter()
+		let late: Context | undefined
+		adapter.get('/stream', (_req, ctx) => {
+			late = ctx
+			adapter.reply(ctx, new Blob(['streamed']).stream())
+		})
+		const response = await adapter.hono.request('/stream')
+		await consume(response)
+		const ctx = late as Context
+
+		expect(() => {
+			adapter.setHeader(ctx, 'x-late', 'yes')
+			adapter.appendHeader(ctx, 'x-late', 'again')
+		}).not.toThrow()
+		expect(ctx.res).toBe(response)
+		expect(response.headers.has('x-late')).toBe(false)
+	})
+
 	test('reach the reply of the route that writes them after reply()', async () => {
 		const cancel = vi.fn()
 		const adapter = new HonoAdapter()

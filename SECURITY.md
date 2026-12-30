@@ -71,8 +71,9 @@ details in public discussions.
   sidecar `serveStatic()` could pick for the accepted encodings is checked,
   and the check and `serveStatic()` resolve the request path once, through
   one `rewriteRequestPath` call.
-  A symlinked root is resolved again when a file is not inside the directory
-  it pointed at before, so a deploy can switch it.
+  The root is resolved once for every request, so a deploy can switch a
+  symlinked root, and from then on a link back to the previous release leads
+  outside the root.
   The check and the read are separate file system operations, so the
   adapter trusts the asset directory not to change between them: keep it
   read-only to the application and free of links created at runtime.
