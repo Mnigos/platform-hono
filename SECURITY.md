@@ -57,3 +57,4 @@ for `bun.maxRequestBodySize`) do not go through Nest, so security hooks such
 as `useSecurityHeaders()` and CORS do not add their headers to them.
 
 Treat host headers, forwarded headers, redirect targets, and static asset
+options as trust-boundary inputs owned by the consuming application.
