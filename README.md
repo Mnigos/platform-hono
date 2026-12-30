@@ -129,6 +129,8 @@ new HonoAdapter({ bun: { maxRequestBodySize: 50 * 1024 * 1024 } })
 On the supported Bun 1.3 releases this cap is checked against the declared
 `Content-Length` before dispatch, so a streamed (chunked) body is still
 limited by the adapter's `bodyLimit` and `requestSizeLimits`. Keep those set.
+Bun 1.4 also answers a chunked body above the cap with its own 413, and a
+handler that is already reading the body has its read rejected.
 
 The adapter answers a request Bun cannot build a valid absolute URL for, such
 as one with a malformed `Host` header (`bad host`, `[::1`, `host:99999`) or an

@@ -275,6 +275,19 @@ describe('duplicate Content-Type', () => {
 			],
 			400,
 		],
+		[
+			'a second Content-Type whose quote closes an unterminated one',
+			[
+				'Content-Type: text/plain; profile="open',
+				'Content-Type: multipart/form-data; boundary="abc"',
+			],
+			400,
+		],
+		[
+			'two Content-Type headers whose open quotes close each other',
+			['Content-Type: application/json; a="', 'Content-Type: text/plain; b="'],
+			400,
+		],
 		['one Content-Type', ['Content-Type: application/json'], 201],
 	] as const)('answers %s with %i', async (_label, headers, status) => {
 		const app = await startApp()

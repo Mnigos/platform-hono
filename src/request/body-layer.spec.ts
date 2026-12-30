@@ -89,6 +89,8 @@ interface NodeRequestOptions {
 	headers: Record<string, string>
 	method?: string
 	path?: string
+	/** `incoming.rawBody`, as a wrapper that read the body itself sets it. */
+	rawBody?: Buffer
 	rawHeaders?: string[]
 }
 
@@ -100,6 +102,7 @@ function sendNodeRequest(
 		headers,
 		method = 'POST',
 		path = '/echo',
+		rawBody,
 		rawHeaders = Object.entries(headers).flat(),
 	}: NodeRequestOptions
 ) {
@@ -110,6 +113,7 @@ function sendNodeRequest(
 		method,
 		rawHeaders: ['Host', 'localhost', ...rawHeaders],
 		url: path,
+		...(rawBody && { rawBody }),
 	})
 	const outgoing = Object.assign(new EventEmitter(), { setHeader: vi.fn() })
 	return adapter.hono.request(createNodeServerRequest(incoming), undefined, {
@@ -284,6 +288,71 @@ describe('body layer', () => {
 		})
 	})
 
+	test.each([
+		'json',
+		'text',
+		'arrayBuffer',
+	] as const)('drops the body ctx.req.%s() cached before middleware replaced the request', async method => {
+		const adapter = new HonoAdapter()
+		adapter.hono.use('/echo', async (ctx, next) => {
+			await ctx.req[method]()
+			ctx.req.raw = new Request(ctx.req.raw.url, {
+				body: '{"replaced":true}',
+				headers: { 'content-type': 'application/json' },
+				method: 'POST',
+			})
+			await next()
+		})
+		adapter.initHttpServer({})
+		adapter.post('/echo', async (req, ctx) => {
+			await adapter.reply(ctx, {
+				body: getNestHonoRequest(req).body,
+				raw: await ctx.req.raw.clone().json(),
+				hono: await ctx.req.json(),
+			})
+		})
+
+		const response = await postText(
+			adapter,
+			'{"original":true}',
+			'application/json'
+		)
+
+		await expect(response.json()).resolves.toEqual({
+			body: { replaced: true },
+			hono: { replaced: true },
+			raw: { replaced: true },
+		})
+	})
+
+	test('keeps the body Hono cached from the replacement itself', async () => {
+		const adapter = new HonoAdapter({
+			bodyLimit: false,
+			skipBodyParserFor: ['/echo'],
+		})
+		adapter.initHttpServer({})
+		adapter.hono.use('/echo', async (ctx, next) => {
+			ctx.req.raw = new Request(ctx.req.raw.url, {
+				body: '{"replaced":true}',
+				headers: { 'content-type': 'application/json' },
+				method: 'POST',
+			})
+			await ctx.req.json()
+			await next()
+		})
+		adapter.post('/echo', async (_req, ctx) => {
+			await adapter.reply(ctx, await ctx.req.json())
+		})
+
+		const response = await postText(
+			adapter,
+			'{"original":true}',
+			'application/json'
+		)
+
+		await expect(response.json()).resolves.toEqual({ replaced: true })
+	})
+
 	test('keeps the parsed body when middleware only reads the adapter copy', async () => {
 		const parsedBodies: unknown[] = []
 		const adapter = new HonoAdapter()
@@ -382,6 +451,36 @@ describe('body layer', () => {
 			'text/plain; profile="unterminated\\, application/json',
 			400,
 		],
+		[
+			'a joined type whose own quote closes the open one',
+			'text/plain; profile="open, multipart/form-data; boundary="abc"',
+			400,
+		],
+		[
+			'a joined type between two quotes that close each other',
+			'application/json; a=", text/plain; b="',
+			400,
+		],
+		[
+			'a joined type without parameters before the closing quote',
+			'application/json; a=", text/plain"',
+			400,
+		],
+		[
+			'a closing quote that does not end the parameter',
+			'text/plain; a="b, c"d',
+			400,
+		],
+		[
+			'a quoted comma before another parameter',
+			'text/plain; a="b, c" ; d=e',
+			200,
+		],
+		[
+			'quoted URLs',
+			'application/ld+json; profile="http://a.test/b, http://a.test/c"',
+			200,
+		],
 	])('answers %s (%s) with %i', async (_label, contentType, status) => {
 		const adapter = createEchoAdapter()
 		adapter.initHttpServer({})
@@ -416,6 +515,29 @@ describe('body layer', () => {
 			message: 'Duplicate Content-Type header',
 		})
 		expect(single.status).toBe(200)
+	})
+
+	test.each([
+		['no', {}],
+		['a zero', { 'content-length': '0' }],
+		['a shorter', { 'content-length': '2' }],
+	])('counts incoming.rawBody behind %s Content-Length', async (_label, framing) => {
+		const adapter = createEchoAdapter({ bodyLimit: 4 })
+		adapter.initHttpServer({})
+		const headers = { 'content-type': 'text/plain', ...framing }
+
+		const large = await sendNodeRequest(adapter, {
+			headers,
+			rawBody: Buffer.from('12345678901234'),
+		})
+		const small = await sendNodeRequest(adapter, {
+			headers,
+			rawBody: Buffer.from('1234'),
+		})
+
+		expect(large.status).toBe(413)
+		expect(small.status).toBe(200)
+		await expect(small.json()).resolves.toEqual({ body: '1234' })
 	})
 
 	test('reads the Content-Type of a native Request passed with unrelated Node bindings', async () => {

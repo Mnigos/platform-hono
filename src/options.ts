@@ -29,7 +29,9 @@ export interface BunRuntimeOptions {
 	 * security headers. On the supported Bun 1.3 releases Bun checks it
 	 * against the declared `Content-Length` before dispatch, so streamed
 	 * (chunked) bodies still rely on `bodyLimit` and `requestSizeLimits`,
-	 * which stay the primary limits. A positive safe integer (`0` is
+	 * which stay the primary limits. Bun 1.4 also answers a chunked body above
+	 * it with its own `413`, and a handler already reading that body has its
+	 * read rejected. A positive safe integer (`0` is
 	 * rejected, since Bun would read it as its 128 MiB default); defaults to
 	 * `Number.MAX_SAFE_INTEGER` (no transport cap).
 	 */
