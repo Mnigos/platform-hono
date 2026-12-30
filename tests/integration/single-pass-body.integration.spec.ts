@@ -121,6 +121,7 @@ async function startLazyApp(
 	if (!address || typeof address === 'string')
 		throw new Error('Could not resolve test server address')
 	return {
+		adapter,
 		baseUrl: `http://127.0.0.1:${address.port}`,
 		close: () => app.close(),
 	}
@@ -703,18 +704,27 @@ describe('single-pass request bodies', () => {
 			)
 			const app = await startLazyApp({ bodyLimit: 4 }, {}, nestApp => {
 				const adapter = nestApp.getHttpAdapter() as unknown as HonoAdapter
-				adapter.setErrorHandler((_error, _req, ctx) => {
-					adapter.setHeader(ctx, 'connection', 'keep-alive')
-					adapter.reply(ctx, 'too large', 413)
-				})
 				adapter.post('/side', sideHandler)
+			})
+			const { adapter } = app
+			// After listen(), as Nest installs its own error handler during init.
+			adapter.setErrorHandler((_error, _req, ctx) => {
+				adapter.setHeader(ctx, 'connection', 'keep-alive')
+				adapter.reply(ctx, 'too large', 413)
 			})
 			try {
 				const received = await sendPipelined(app.baseUrl, [
 					`${echoHead}Content-Length: 14\r\n\r\n${oversized}POST /side HTTP/1.1\r\nHost: localhost\r\n\r\n`,
 				])
 
+				// Resolves only once the server closed the connection.
 				expect(received).toMatch(PAYLOAD_TOO_LARGE)
+				expect(received.toLowerCase()).toContain(
+					'\r\nconnection: keep-alive\r\n'
+				)
+				expect(received.toLowerCase()).not.toContain('connection: close')
+				expect(received).toContain('too large')
+				expect(received.match(STATUS_LINES)).toHaveLength(1)
 				expect(sideHandler).not.toHaveBeenCalled()
 			} finally {
 				await app.close()
