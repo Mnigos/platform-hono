@@ -90,8 +90,8 @@ export class BodyLayer {
 		const handler: MiddlewareHandler = (ctx, next) => {
 			const state = getRequestState(ctx, this.adapterOptions)
 			syncRawRequest(state)
-			state.deferredParseReached = true
 			const pending = this.prepare(ctx, state, true)
+			state.deferredParseReached = true
 			return pending ? pending.then(() => next()) : next()
 		}
 		bodyLimitLayers.add(handler)
@@ -104,7 +104,8 @@ export class BodyLayer {
 	 * enforces the body limits again and parses the body when no parsed body
 	 * is left. With `parseDeferred`, it also runs the parsers the body layer
 	 * left to `createParseLayer()`, for a route registered ahead of that
-	 * layer. Without it (middleware), a request that has not reached that
+	 * layer; they run once, so a route behind that layer does not repeat
+	 * them. Without it (middleware), a request that has not reached that
 	 * layer yet keeps those parsers deferred: only the early ones run, so
 	 * later middleware can still rewrite it. Returns `undefined` when nothing
 	 * has to be awaited.
@@ -116,7 +117,7 @@ export class BodyLayer {
 				state,
 				this.defersLateParsers && !parseDeferred && !state.deferredParseReached
 			)
-		if (parseDeferred && this.defersLateParsers)
+		if (parseDeferred && this.defersLateParsers && !state.deferredParseReached)
 			return this.parseMatching(ctx, state)
 	}
 
@@ -137,22 +138,35 @@ export class BodyLayer {
 			hasDuplicateContentType(state, contentType)
 		)
 			throw new BadRequestException('Duplicate Content-Type header')
-		if (hasBody) {
-			const { adapterOptions } = this
-			const pendingLimit = enforceRequestBodyLimit(
-				ctx,
-				adapterOptions,
-				getRequestSizeLimit(state.pathname, adapterOptions.requestSizeLimits),
-				contentType,
-				match.limit
-			)
-			if (pendingLimit)
-				return pendingLimit.then(() => {
-					syncRawRequest(state)
-					state.limitCheckedRaw = ctx.req.raw
-					return this.parse(ctx, state, match, contentType)
-				})
-		}
+		if (hasBody) return this.limitAndParse(ctx, state, match, contentType)
+		state.limitCheckedRaw = ctx.req.raw
+		return this.parse(ctx, state, match, contentType)
+	}
+
+	/** Enforces the body limits for `contentType`, then parses the body. */
+	private limitAndParse(
+		ctx: Context,
+		state: RequestState,
+		match: ParserMatch,
+		contentType: string | undefined
+	) {
+		const { adapterOptions } = this
+		const pendingLimit = enforceRequestBodyLimit(
+			ctx,
+			adapterOptions,
+			getRequestSizeLimit(state.pathname, adapterOptions.requestSizeLimits),
+			contentType,
+			match.limit
+		)
+		if (pendingLimit)
+			return pendingLimit.then(() => {
+				syncRawRequest(state)
+				// The limits hold for this type, also when counting the body
+				// replaced `ctx.req.raw` and reset it.
+				state.contentType = contentType ?? null
+				state.limitCheckedRaw = ctx.req.raw
+				return this.parse(ctx, state, match, contentType)
+			})
 		state.limitCheckedRaw = ctx.req.raw
 		return this.parse(ctx, state, match, contentType)
 	}
@@ -162,20 +176,35 @@ export class BodyLayer {
 	 * body layer already enforced: every registered parser, defaults
 	 * included. The `Content-Type` is read again, as middleware may have
 	 * rewritten it in place since, and checked for duplicates when a parser
-	 * runs, also for a request without a body (`HEAD`).
+	 * runs, also for a request without a body (`HEAD`). The body layer
+	 * enforced the limits of the earlier type, so a rewritten one gets its own
+	 * parser limit and `multipartLimits` before the body is parsed.
 	 */
 	private parseMatching(ctx: Context, state: RequestState) {
-		if (state.method === 'GET' || !this.parsers?.isRegistered) return
+		const { multipartLimits } = this.adapterOptions
+		if (
+			state.method === 'GET' ||
+			!(this.parsers?.isRegistered || multipartLimits)
+		)
+			return
 		const contentType =
 			getCurrentRequest(state).headers.get('content-type') ?? undefined
+		const isRewritten = (contentType ?? null) !== state.contentType
 		state.contentType = contentType ?? null
-		const match = this.parsers.match(ctx, contentType)
+		const match = this.parsers?.match(ctx, contentType) ?? NO_PARSER
 		if (
 			contentType !== undefined &&
 			match.parser !== undefined &&
 			hasDuplicateContentType(state, contentType)
 		)
 			throw new BadRequestException('Duplicate Content-Type header')
+		if (
+			isRewritten &&
+			(match.limit !== undefined || multipartLimits) &&
+			mayHaveRequestBody(state) &&
+			!ctx.req.raw.bodyUsed
+		)
+			return this.limitAndParse(ctx, state, match, contentType)
 		return this.parse(ctx, state, match, contentType)
 	}
 

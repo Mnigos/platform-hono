@@ -23,9 +23,9 @@ details in public discussions.
   original path, so have it normalize paths as well before it applies path
   rules.
 - On Bun, a request without a valid absolute URL (a malformed `Host` such as
-  `bad host`, `[::1` or `host:99999`, or HTTP/1.0 without `Host`) is rejected
-  with `400 Bad Request`, and errors that escape the app get a plain `500`
-  without details.
+  `bad host`, `[::1` or `host:99999`, an empty authority as in `http:///a/b`,
+  or HTTP/1.0 without `Host`) is rejected with `400 Bad Request`, and errors
+  that escape the app get a plain `500` without details.
 - A duplicated `Content-Type` is rejected with `400` when the request may
   carry a body, or when a body parser still runs for it (a `HEAD` request
   with a JSON type). Requests without a body are not checked.
@@ -34,8 +34,14 @@ details in public discussions.
   middleware runs. A Hono handler or mounted Hono app does not go through
   Nest's route layer, so a `ctx.req.raw` that Hono middleware replaced in
   front of it reaches it without a second check.
-- During a `return503OnClosing` shutdown the body layer answers `503` before
-  body limits and before any middleware or mounted Hono app.
+- When middleware registered before `NestFactory.create()` rewrites the
+  `Content-Type` in place, the parser limit of the new type and
+  `multipartLimits` are enforced before the body is parsed.
+- A `Content-Length` proves a body's size only on the request the server
+  created. The body of any other request, such as one a wrapped `hono.fetch`
+  built around a decompressed body, is counted.
+- During a `return503OnClosing` shutdown requests are answered with `503`
+  before body limits and before any middleware or mounted Hono app.
 - HTTP/2 request bodies on Node.js are always counted, also for `GET` and
   `HEAD` and when `Content-Length` is declared.
 - `bun.maxRequestBodySize` is checked by Bun against the declared

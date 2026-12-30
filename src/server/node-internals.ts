@@ -198,3 +198,12 @@ export function getNodeServerInternals() {
 	}
 	return internals ?? undefined
 }
+
+/** Whether `request` is a `@hono/node-server` request of exactly `incoming`. */
+export function ownsIncoming(request: Request, incoming: object) {
+	const incomingKey = getNodeServerInternals()?.incomingKey
+	return (
+		incomingKey !== undefined &&
+		(request as InternalRequest)[incomingKey] === incoming
+	)
+}

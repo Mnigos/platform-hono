@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events'
 import type { ServerOptions as HttpsServerOptions } from 'node:https'
 import type { AddressInfo } from 'node:net'
 import { Server as TlsServer } from 'node:tls'
+import { markBunServerRequest } from '../helpers/bun-server'
 import { DEFAULT_BUN_IDLE_TIMEOUT } from '../options'
 
 type FetchHandler = (
@@ -101,8 +102,10 @@ export function hasValidHttpUrl(request: Request) {
 	// request on with a relative URL, which the check above already rejects.
 	const host = request.headers.get('host')
 	if (host !== null && HOST_DELIMITER_REGEX.test(host)) return false
-	if (COMMON_AUTHORITY_REGEX.test(getUrlAuthority(url, schemeEnd))) return true
-	return URL.canParse(url)
+	const authority = getUrlAuthority(url, schemeEnd)
+	// A URL parser reads `http:///a/b` as the host `a` and the path `/b`.
+	if (!authority) return false
+	return COMMON_AUTHORITY_REGEX.test(authority) || URL.canParse(url)
 }
 
 /**
@@ -161,12 +164,16 @@ export class BunHttpServer extends EventEmitter {
 
 	/**
 	 * `fetch` is wrapped once here, so every request, whether the fast path
-	 * or `hono.fetch()` (or its replacement) serves it, passes the URL check.
+	 * or `hono.fetch()` (or its replacement) serves it, passes the URL check
+	 * and is recorded as created by `Bun.serve`.
 	 */
 	constructor(fetch: FetchHandler, options: BunHttpServerOptions = {}) {
 		super()
-		this.fetch = (request, server) =>
-			hasValidHttpUrl(request) ? fetch(request, server) : rejectInvalidUrl()
+		this.fetch = (request, server) => {
+			if (!hasValidHttpUrl(request)) return rejectInvalidUrl()
+			markBunServerRequest(request)
+			return fetch(request, server)
+		}
 		this.forceCloseConnections = options.forceCloseConnections ?? false
 		this.idleTimeout = options.idleTimeout ?? DEFAULT_BUN_IDLE_TIMEOUT
 		this.maxRequestBodySize = getMaxRequestBodySize(options.maxRequestBodySize)

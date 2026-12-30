@@ -1,5 +1,6 @@
 import type { Context } from 'hono'
-import { getBunServer } from '../helpers/bun-server'
+import { isBunServerRequest } from '../helpers/bun-server'
+import { ownsIncoming } from '../server/node-internals'
 import type { RequestState } from './request-state-core'
 import type { NodeSocketLike } from './socket-bridge'
 
@@ -49,23 +50,25 @@ export function readRequestHeader(
 }
 
 /**
- * Whether the request arrived through a server that enforces HTTP/1.x
- * framing (`@hono/node-server` over HTTP/1.x, or `Bun.serve`), so its body
- * cannot be longer than the declared `Content-Length`. HTTP/2 requests on
- * Node.js are not: a stream can send more DATA than its `Content-Length`, so
- * their bodies are counted, like those of direct `hono.fetch()` or
- * `hono.request()` calls.
+ * Whether the server created the request and enforces HTTP/1.x framing on it
+ * (`@hono/node-server` over HTTP/1.x, or `Bun.serve`), so its body cannot be
+ * longer than the declared `Content-Length`. HTTP/2 requests on Node.js are
+ * not framed: a stream can send more DATA than its `Content-Length`. Neither
+ * is a request only passed on with the server's bindings, such as one a
+ * wrapped `hono.fetch` built around a decompressed body. Those bodies are
+ * counted, like those of direct `hono.fetch()` or `hono.request()` calls.
  */
-export function isTransportFramed(ctx: Context) {
-	const { incoming } = getNodeBindings(ctx)
-	if (incoming) return incoming.httpVersionMajor === 1
-	return getBunServer(ctx) !== undefined
+export function isTransportFramed({ incoming, rawRequest }: RequestState) {
+	if (incoming)
+		return incoming.httpVersionMajor === 1 && ownsIncoming(rawRequest, incoming)
+	return isBunServerRequest(rawRequest)
 }
 
 /**
  * Whether the request can carry a body. Only an unchanged HTTP/1.x request
- * from `@hono/node-server` proves a missing body by its headers (no
- * `Content-Length` or `Transfer-Encoding`). An unchanged HTTP/2 request on
+ * `@hono/node-server` created for this `incoming` proves a missing body by
+ * its headers (no `Content-Length` or `Transfer-Encoding`). An unchanged
+ * HTTP/2 request on
  * Node.js always may have one: a stream can carry DATA frames without either
  * header, also for `GET` and `HEAD`, whose Fetch `body` `@hono/node-server`
  * leaves `null`. Other requests, `Bun.serve` ones included, are checked by
@@ -80,7 +83,8 @@ export function mayHaveRequestBody(state: RequestState) {
 	const { headers } = incoming
 	if (headers['transfer-encoding'] !== undefined) return true
 	const contentLength = headers['content-length']
-	return contentLength !== undefined && contentLength !== '0'
+	if (contentLength !== undefined && contentLength !== '0') return true
+	return !ownsIncoming(rawRequest, incoming) && currentRequest.body !== null
 }
 
 /**

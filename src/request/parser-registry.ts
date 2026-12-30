@@ -68,6 +68,8 @@ export class ParserRegistry {
 	private readonly entries = new Map<string, ParserEntry>()
 	private entryList: ParserEntry[] = []
 	private readonly logger: Logger
+	/** App-wide `rawBody: true`, which later registrations get as well. */
+	private rawBodyForAll = false
 
 	constructor(logger: Logger) {
 		this.logger = logger
@@ -79,7 +81,8 @@ export class ParserRegistry {
 
 	/**
 	 * Registers or updates a parser type. A repeated type keeps its place;
-	 * the latest explicit limit wins, and `rawBody` stays on once requested.
+	 * the latest explicit limit wins, and `rawBody` stays on once requested,
+	 * for the type or for the whole app.
 	 */
 	register(type: string, rawBody: boolean, options?: BodyParserOptions) {
 		const configuredLimit = parseBodyLimit(
@@ -97,7 +100,7 @@ export class ParserRegistry {
 		}
 		this.entries.set(canonicalType, {
 			limit: configuredLimit,
-			rawBody,
+			rawBody: rawBody || this.rawBodyForAll,
 			type: canonicalType,
 		})
 		this.entryList = [...this.entries.values()]
@@ -105,17 +108,18 @@ export class ParserRegistry {
 
 	/**
 	 * Registers the missing default parser types through `useBodyParser`
-	 * (the adapter's method, so overrides and spies see every type).
+	 * (the adapter's method, so overrides and spies see every type). The
+	 * app-wide `rawBody` also applies to every explicit registration, custom
+	 * media types included, which otherwise keep their own settings.
 	 */
 	registerDefaults(rawBody: boolean, useBodyParser: UseBodyParser) {
-		const missingTypes: string[] = []
-		for (const type of DEFAULT_PARSER_TYPES) {
-			const entry = this.entries.get(getCanonicalParserType(type))
-			// An explicit registration keeps its limit, but the app-wide
-			// `rawBody` still applies to it (and to the media types it covers).
-			if (entry) entry.rawBody ||= rawBody
-			else missingTypes.push(type)
+		if (rawBody) {
+			this.rawBodyForAll = true
+			for (const entry of this.entryList) entry.rawBody = true
 		}
+		const missingTypes = DEFAULT_PARSER_TYPES.filter(
+			type => !this.entries.has(getCanonicalParserType(type))
+		)
 		if (missingTypes.length === 0) return
 		this.logger.log('Registering parser middleware')
 		for (const type of missingTypes) useBodyParser(type, rawBody)

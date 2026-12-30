@@ -11,6 +11,7 @@ import type { Nest12ApplicationOptions } from '../helpers/nest-12'
 import { getNestHonoRequest } from '../helpers/request'
 import { HonoAdapter } from '../hono-adapter'
 import type { HonoAdapterOptions } from '../options'
+import { ParserRegistry } from './parser-registry'
 
 interface CapturedBody {
 	body?: unknown
@@ -543,6 +544,56 @@ describe('body layer', () => {
 		})
 	})
 
+	test.each([
+		['application/vnd.api+json', '{"ok":true}', { ok: true }],
+		['text/csv', 'a,b', 'a,b'],
+		['application/octet-stream', 'bytes', undefined],
+	])('applies an app-wide rawBody to an early explicit %s parser', async (type, text, parsed) => {
+		const adapter = createEchoAdapter({}, a => {
+			a.useBodyParser(type, false)
+		})
+		adapter.initHttpServer({ rawBody: true })
+
+		const captured = await (await postText(adapter, text, type)).json()
+
+		expect(captured).toMatchObject({ rawBody: text })
+		if (parsed !== undefined) expect(captured).toMatchObject({ body: parsed })
+	})
+
+	test('applies an app-wide rawBody to a parser registered after initHttpServer', async () => {
+		const adapter = createEchoAdapter()
+		adapter.initHttpServer({ rawBody: true })
+		adapter.useBodyParser('application/octet-stream', false)
+
+		const response = await postText(
+			adapter,
+			'bytes',
+			'application/octet-stream'
+		)
+
+		await expect(response.json()).resolves.toMatchObject({ rawBody: 'bytes' })
+	})
+
+	test.each([
+		'0',
+		'2',
+	])('counts a native Request passed with HTTP/1.x bindings declaring Content-Length: %s', async contentLength => {
+		const adapter = createEchoAdapter({ bodyLimit: 4 })
+		adapter.initHttpServer({})
+
+		const response = await postText(
+			adapter,
+			'x'.repeat(14),
+			'text/plain',
+			createNodeEnv(
+				{ 'content-length': contentLength, 'content-type': 'text/plain' },
+				1
+			)
+		)
+
+		expect(response.status).toBe(413)
+	})
+
 	test('parses the restored request when middleware swaps ctx.req.raw and restores it', async () => {
 		const adapter = new HonoAdapter()
 		adapter.initHttpServer({})
@@ -709,6 +760,61 @@ describe('body layer', () => {
 		const response = await postText(adapter, '{"json":true}', 'text/plain')
 
 		await expect(response.json()).resolves.toEqual({ body: { json: true } })
+	})
+
+	test.each([
+		['application/json', '{"text":"longer than 10"}', 413],
+		['application/json', '{"a":1}', 200],
+		[
+			'multipart/form-data; boundary=b',
+			'--b\r\nContent-Disposition: form-data; name="f"; filename="a.txt"\r\n\r\nx\r\n--b--\r\n',
+			400,
+		],
+	])('enforces the limits of a Content-Type rewritten to %s before deferred parsing', async (contentType, body, status) => {
+		const adapter = createEchoAdapter({ multipartLimits: { files: 0 } }, a => {
+			a.hono.use('*', async (ctx, next) => {
+				ctx.req.raw.headers.set('content-type', contentType)
+				await next()
+			})
+		})
+		adapter.useBodyParser('json', false, { limit: 10 })
+		adapter.initHttpServer({})
+
+		expect((await postText(adapter, body)).status).toBe(status)
+	})
+
+	test('scans a body rewritten to multipart that no parser reads', async () => {
+		const adapter = createEchoAdapter({ multipartLimits: { files: 0 } }, a => {
+			a.hono.use('*', async (ctx, next) => {
+				ctx.req.raw.headers.set(
+					'content-type',
+					'multipart/form-data; boundary=b'
+				)
+				await next()
+			})
+		})
+		adapter.initHttpServer({ bodyParser: false })
+
+		const response = await postText(
+			adapter,
+			'--b\r\nContent-Disposition: form-data; name="f"; filename="a.txt"\r\n\r\nx\r\n--b--\r\n'
+		)
+
+		expect(response.status).toBe(400)
+	})
+
+	test('runs deferred parsing once for a route behind the parse layer', async () => {
+		const adapter = createEchoAdapter({}, a => {
+			a.hono.use('*', (_ctx, next) => next())
+		})
+		adapter.initHttpServer({})
+		const matchSpy = vi.spyOn(ParserRegistry.prototype, 'match')
+
+		const response = await postText(adapter, '{"a":1}', 'application/json')
+
+		await expect(response.json()).resolves.toEqual({ body: { a: 1 } })
+		// Once in the body layer and once in the parse layer.
+		expect(matchSpy).toHaveBeenCalledTimes(2)
 	})
 
 	test('rejects a duplicate Content-Type on a bodyless HEAD request with deferred parsing', async () => {
