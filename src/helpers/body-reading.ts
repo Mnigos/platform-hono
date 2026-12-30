@@ -19,8 +19,13 @@ export interface CollectedBody {
 	size: number
 }
 
-/** How much more of a body rejected while it was read is discarded. */
-const DRAIN_MAX_BYTES = 1024 * 1024
+/**
+ * How much more of a rejected body is read and thrown away, the same cap
+ * `@hono/node-server` uses. A client that sends no faster than it is read
+ * (a `fetch()` upload) gets its `413` only once the body was taken in;
+ * `DRAIN_TIMEOUT_MS` bounds a slow one.
+ */
+const DRAIN_MAX_BYTES = 64 * 1024 * 1024
 /** How long after the response the rest of such a body may take to arrive. */
 const DRAIN_TIMEOUT_MS = 500
 
@@ -36,28 +41,42 @@ function closeConnection(incoming: IncomingMessage, outgoing: ServerResponse) {
 		outgoing.setHeader('connection', 'close')
 }
 
+/** The size in bytes; a stream with an encoding set emits strings. */
+export function getChunkSize(chunk: Buffer | string) {
+	return typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.byteLength
+}
+
 /**
  * Keeps reading a socket after a `Connection: close` response until the
  * returned function is called. Node.js destroys the socket once such a
  * response is sent (`socket.destroySoon()`), and destroying a socket whose
  * client is still sending makes the kernel reset the connection (TCP RST),
  * so the client loses the response (`write EPIPE` in `fetch()`). Until then
- * only its sending side is ended; the returned function lets the socket be
- * destroyed again, at once when the response was already sent.
+ * only its sending side is ended; the returned function puts the socket's own
+ * `destroySoon()` back, and calls it when the response was already sent.
  */
 function holdSocketOpen(socket: Socket | null | undefined) {
 	const destroySoon = socket?.destroySoon
 	if (!socket || typeof destroySoon !== 'function') return noop
+	const ownDescriptor = Object.getOwnPropertyDescriptor(socket, 'destroySoon')
 	let held = true
 	let ended = false
-	socket.destroySoon = () => {
+	const hold = () => {
 		if (!held) return destroySoon.call(socket)
 		ended = true
 		socket.end()
 	}
+	socket.destroySoon = hold
 	return () => {
 		if (!held) return
 		held = false
+		// Something that wrapped `hold` since keeps its wrapper, which now
+		// reaches the original.
+		if (socket.destroySoon === hold) {
+			if (ownDescriptor)
+				Object.defineProperty(socket, 'destroySoon', ownDescriptor)
+			else Reflect.deleteProperty(socket, 'destroySoon')
+		}
 		if (ended) destroySoon.call(socket)
 	}
 }
@@ -108,9 +127,11 @@ export function drainIncoming(env: NodeRequestEnvironment | undefined) {
 	closeConnection(incoming, outgoing)
 	if (incoming.readableEnded) return
 	let drained = 0
+	let stopped = false
 	let timer: ReturnType<typeof setTimeout> | undefined
 	const release = holdSocketOpen(incoming.socket)
 	const stop = () => {
+		stopped = true
 		release()
 		clearTimeout(timer)
 		incoming.off('data', onData)
@@ -127,7 +148,7 @@ export function drainIncoming(env: NodeRequestEnvironment | undefined) {
 		incoming.destroy()
 	}
 	const onData = (chunk: Buffer | string) => {
-		drained += chunk.length
+		drained += getChunkSize(chunk)
 		if (drained <= DRAIN_MAX_BYTES) return
 		stop()
 		discardIncoming(incoming, outgoing)
@@ -138,7 +159,6 @@ export function drainIncoming(env: NodeRequestEnvironment | undefined) {
 		timer = setTimeout(abandon, DRAIN_TIMEOUT_MS)
 		timer.unref?.()
 	}
-	incoming.on('data', onData)
 	incoming.once('end', stop)
 	incoming.once('error', stop)
 	incoming.once('close', stop)
@@ -147,7 +167,9 @@ export function drainIncoming(env: NodeRequestEnvironment | undefined) {
 		outgoing.once('finish', startTimer)
 		outgoing.once('close', abandon)
 	}
-	incoming.resume()
+	// Last: reading must not start before everything that ends it is in place.
+	incoming.on('data', onData)
+	if (!stopped) incoming.resume()
 }
 
 /**
@@ -186,6 +208,15 @@ function collectChunk(
 	body.chunks.push(chunk)
 }
 
+/**
+ * Checks a body that was already read against limits that apply to it since,
+ * and throws the error to reject the request with. Nothing is left to drain.
+ */
+export function checkBufferedBody(bytes: Uint8Array, limit: BodyReadLimit) {
+	const error = collectChunk({ chunks: [], size: 0 }, bytes, limit)
+	if (error) throw error
+}
+
 /** Reads a body from Node's `IncomingMessage` within its limits. */
 export async function readIncomingBody(
 	env: NodeRequestEnvironment,
@@ -209,8 +240,9 @@ export async function readIncomingBody(
 }
 
 /**
- * Reads a Fetch body stream within its limits. On Node.js, a rejected body
- * is drained as `readIncomingBody()` drains it.
+ * Reads a Fetch body stream within its limits. With `env`, the bindings of
+ * the connection the body arrives on, a rejected body is drained as
+ * `readIncomingBody()` drains it.
  */
 export async function readStreamBody(
 	stream: ReadableStream<Uint8Array>,

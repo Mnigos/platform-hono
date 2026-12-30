@@ -905,20 +905,26 @@ describe('body layer', () => {
 		adapter.get('/h2', (_req, ctx) => {
 			adapter.reply(ctx, 'ok')
 		})
-		const createEnv = (data: string) => ({
-			incoming: Object.assign(Readable.from([Buffer.from(data)]), {
-				headers: {},
+		const send = (data: string) => {
+			const incoming = Object.assign(Readable.from([Buffer.from(data)]), {
+				headers: { host: 'localhost' },
 				httpVersionMajor: 2,
-			}),
-			outgoing: new EventEmitter(),
-		})
+				method,
+				rawHeaders: [],
+				url: '/h2',
+			})
+			return adapter.hono.request(
+				createNodeServerRequest(incoming),
+				undefined,
+				{
+					incoming,
+					outgoing: new EventEmitter(),
+				}
+			)
+		}
 
-		const large = await adapter.hono.request(
-			'/h2',
-			{ method },
-			createEnv('x'.repeat(100))
-		)
-		const small = await adapter.hono.request('/h2', { method }, createEnv('xx'))
+		const large = await send('x'.repeat(100))
+		const small = await send('xx')
 
 		expect(large.status).toBe(413)
 		expect(small.status).toBe(200)
@@ -1174,6 +1180,46 @@ describe('body layer', () => {
 		)
 
 		expect(response.status).toBe(400)
+	})
+
+	/** Posts `body` in chunks, so the body limits have to count it. */
+	function postChunked(adapter: HonoAdapter, body: string) {
+		return adapter.hono.request('/echo', {
+			body: new ReadableStream({
+				start(controller) {
+					controller.enqueue(new TextEncoder().encode(body))
+					controller.close()
+				},
+			}),
+			duplex: 'half',
+			headers: { 'content-type': 'text/plain' },
+			method: 'POST',
+		} as RequestInit & { duplex: 'half' })
+	}
+
+	test.each([
+		['application/json', '{"text":"longer than 10"}', 413],
+		['application/json', '{"a":1}', 200],
+		[
+			'multipart/form-data; boundary=b',
+			'--b\r\nContent-Disposition: form-data; name="f"; filename="a.txt"\r\n\r\nx\r\n--b--\r\n',
+			400,
+		],
+	])('checks the bytes already read of a chunked body rewritten to %s against its limits', async (contentType, body, status) => {
+		const useReader = vi.spyOn(ReadableStream.prototype, 'getReader')
+		// No multipart parser, so only the limits can reject the form.
+		const adapter = createEchoAdapter({ multipartLimits: { files: 0 } }, a => {
+			a.hono.use('*', async (ctx, next) => {
+				ctx.req.raw.headers.set('content-type', contentType)
+				await next()
+			})
+		})
+		adapter.useBodyParser('json', false, { limit: 10 })
+		adapter.initHttpServer({ bodyParser: false })
+
+		expect((await postChunked(adapter, body)).status).toBe(status)
+		// Read once, by the body layer.
+		expect(useReader).toHaveBeenCalledTimes(1)
 	})
 
 	test('runs deferred parsing once for a route behind the parse layer', async () => {

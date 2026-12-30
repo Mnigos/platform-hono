@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
 import { BadRequestException, PayloadTooLargeException } from '@nestjs/common'
 import type { Context } from 'hono'
+import { createNodeServerRequest } from '../../tests/fixtures/node-server-request'
 import type { HonoAdapterOptions, RequestSizeLimit } from '../options'
 import { enforceRequestBodyLimit, parseBodyLimit } from './body-limit'
 import { parseRequestBody } from './body-parser'
@@ -52,6 +53,18 @@ function createContext(options: {
 	}
 
 	return { env: options.environment, req: request } as unknown as Context
+}
+
+/** A context of the `GET` request `@hono/node-server` created for `incoming`. */
+function createNodeContext<TIncoming extends { headers: object }>(
+	incoming: TIncoming,
+	outgoing?: EventEmitter
+) {
+	Object.assign(incoming.headers, { host: 'localhost' })
+	Object.assign(incoming, { method: 'GET', rawHeaders: [], url: '/parse' })
+	const ctx = createContext({ environment: { incoming, outgoing } })
+	ctx.req.raw = createNodeServerRequest(incoming)
+	return ctx
 }
 
 async function parse(
@@ -248,10 +261,10 @@ describe('body parser helpers', () => {
 			destroyed: false,
 			writableFinished: false,
 		})
-		const ctx = createContext({
-			environment: { incoming: { destroy, pause }, outgoing },
-			headers: { 'content-length': '1000000000' },
-		})
+		const ctx = createNodeContext(
+			{ destroy, headers: { 'content-length': '1000000000' }, pause },
+			outgoing
+		)
 
 		await expect(
 			enforceRequestBodyLimit(ctx, { bodyLimit: 3 })
@@ -274,7 +287,7 @@ describe('body parser helpers', () => {
 			setHeader: vi.fn(),
 			writableFinished: false,
 		})
-		const ctx = createContext({ environment: { incoming, outgoing } })
+		const ctx = createNodeContext(incoming, outgoing)
 		incoming.push('xxxx')
 		return { ctx, incoming, outgoing }
 	}
@@ -339,9 +352,10 @@ describe('body parser helpers', () => {
 
 	test('destroys a bodyless Node request at once without a pending response', async () => {
 		const destroy = vi.fn()
-		const ctx = createContext({
-			environment: { incoming: { destroy, pause: vi.fn() } },
+		const ctx = createNodeContext({
+			destroy,
 			headers: { 'content-length': '1000000000' },
+			pause: vi.fn(),
 		})
 
 		await expect(

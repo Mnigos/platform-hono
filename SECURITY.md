@@ -52,15 +52,18 @@ details in public discussions.
   on the request does not change how its body is limited.
 - HTTP/2 request bodies on Node.js are always counted, also for `GET` and
   `HEAD` and when `Content-Length` is declared.
-- A Node.js HTTP/1.x request whose body goes over its limit while it is read
-  gets its `413` (or multipart `400`) with `Connection: close`, and the rest
-  of its body is discarded, up to 1 MiB more and until 500 ms after the
-  response, so a client still sending can read the response; past that the
-  request is destroyed. A half-read body never stays on a kept-alive
-  connection. A declared `Content-Length` over the limit is refused unread on
-  Node's `IncomingMessage` itself, also with `Connection: close`, and the
-  request is destroyed after the response. HTTP/2 streams end after the
-  response, without `Connection: close`.
+- A Node.js HTTP/1.x request whose body goes over its limit, by its declared
+  `Content-Length` or while it is read, gets its `413` (or multipart `400`)
+  with `Connection: close`. The rest of its body is read and thrown away, up
+  to 64 MiB more and until 500 ms after the response, so a client still
+  sending can read the response. Past either bound the request is destroyed.
+  A half-read body never stays on a kept-alive connection. A declared
+  `Content-Length` above 64 MiB is refused unread, and the request is
+  destroyed after the response. So is any body over its limit on HTTP/2,
+  where only the stream ends, without `Connection: close`.
+- Rejecting a request that middleware put in place of the server's own, or a
+  native `Request` passed with Node.js bindings, does not read, close or
+  destroy the connection, which carries another request.
 - On Node.js a body is read from `IncomingMessage` directly only while
   `@hono/node-server` still owns it unread (no Fetch request created, no
   `rawBody`, no stream encoding, not read, errored, or aborted); every other

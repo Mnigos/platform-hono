@@ -22,8 +22,10 @@ import {
 import { ownsIncoming, ownsUnreadIncoming } from '../server/node-internals'
 import {
 	type CollectedBody,
+	checkBufferedBody,
 	concatChunks,
 	drainIncoming,
+	getChunkSize,
 	type NodeRequestEnvironment,
 	readIncomingBody,
 	readStreamBody,
@@ -102,7 +104,7 @@ export function enforceConsumedBodyLimit(
 		parserLimit
 	)
 	if (contentLength !== undefined && contentLength > maxBytes)
-		return rejectDeclaredLength(ctx, errorMessage)
+		return rejectDeclaredLength(ctx, errorMessage, contentLength)
 }
 
 /** The lowest limit that applies to the body, and the message it rejects with. */
@@ -138,6 +140,12 @@ function enforceRawBodyLimit(
 	errorMessage: string,
 	multipartScanner?: MultipartLimitScanner
 ) {
+	const buffered = getExistingState(ctx)?.bufferedBody
+	// A body already read has a known size, whatever its headers say.
+	if (buffered) {
+		checkBufferedBody(buffered, { errorMessage, maxBytes, multipartScanner })
+		return
+	}
 	const trustedFraming = hasTrustedFraming(ctx)
 	const contentLength = parseContentLength(
 		getFramingHeader(ctx, 'content-length', trustedFraming)
@@ -179,6 +187,24 @@ function getFramingHeader(
 }
 
 /**
+ * Whether the current request is the one `@hono/node-server` created for
+ * exactly this `incoming`, so its body is the one on the connection. A
+ * replacement, or a native request passed with these bindings, has a body of
+ * its own: rejecting that one says nothing about the connection, which must
+ * stay open and unread by the adapter.
+ */
+function ownsConnectionBody(
+	ctx: Context,
+	incoming: IncomingMessage | undefined
+): incoming is IncomingMessage {
+	if (!incoming) return false
+	const state = getExistingState(ctx)
+	return (
+		(!state || isOriginalRequest(state)) && ownsIncoming(ctx.req.raw, incoming)
+	)
+}
+
+/**
  * Refuses a body by its declared `Content-Length`, unread. An unchanged
  * `@hono/node-server` request is refused on Node's `IncomingMessage`
  * (`Connection: close` over HTTP/1.x, see `rejectIncomingBody`), without
@@ -192,19 +218,10 @@ async function rejectDeclaredLength(
 ) {
 	const env = ctx.env as NodeRequestEnvironment | undefined
 	const incoming = env?.incoming
-	const state = getExistingState(ctx)
-	if (
-		incoming &&
-		state &&
-		isOriginalRequest(state) &&
-		ownsIncoming(state.rawRequest, incoming)
-	)
+	if (ownsConnectionBody(ctx, incoming))
 		rejectIncomingBody({ ...env, incoming }, contentLength)
-	else if (!state?.pendingRawRequest) {
-		const body = ctx.req.raw.body
-		if (body) await body.cancel().catch(() => undefined)
-		else if (incoming) rejectIncomingBody({ ...env, incoming }, contentLength)
-	}
+	else if (!getExistingState(ctx)?.pendingRawRequest)
+		await ctx.req.raw.body?.cancel().catch(() => undefined)
 	throw new PayloadTooLargeException(errorMessage)
 }
 
@@ -263,9 +280,13 @@ async function readBodyWithinLimit(
 			limit
 		)
 	else if (rawRequest.body)
-		body = await readStreamBody(rawRequest.body, env, limit)
+		body = await readStreamBody(
+			rawRequest.body,
+			ownsConnectionBody(ctx, incoming) ? env : undefined,
+			limit
+		)
 	else {
-		if (incoming)
+		if (ownsConnectionBody(ctx, incoming))
 			await enforceIncomingBodyLimit(
 				env as NodeRequestEnvironment & { incoming: IncomingMessage },
 				maxBytes,
@@ -311,8 +332,7 @@ async function enforceIncomingBodyLimit(
 	// connection before the client receives the `413`. The rest is drained
 	// once the iterator let go of the stream.
 	for await (const chunk of incoming.iterator({ destroyOnReturn: false })) {
-		size +=
-			typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.byteLength
+		size += getChunkSize(chunk)
 		if (size > maxBytes) break
 	}
 	if (size <= maxBytes) return

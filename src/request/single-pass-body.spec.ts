@@ -1,8 +1,12 @@
 import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
-import { getRequestListener } from '@hono/node-server'
 import { HttpException, Logger } from '@nestjs/common'
 import type { Context } from 'hono'
+import { createNodeServerRequest } from '../../tests/fixtures/node-server-request'
+import {
+	drainIncoming,
+	type NodeRequestEnvironment,
+} from '../helpers/body-reading'
 import { getNestHonoRequest } from '../helpers/request'
 import { HonoAdapter } from '../hono-adapter'
 import { getNestRequest } from './nest-request'
@@ -16,6 +20,10 @@ beforeEach(() => {
 afterEach(() => {
 	vi.restoreAllMocks()
 })
+
+interface HeadersRequest {
+	headers: Record<string, string>
+}
 
 function getState(ctx: Context) {
 	return (ctx.req as Context['req'] & { [REQUEST_STATE]: RequestState })[
@@ -81,31 +89,11 @@ function createChunkedNodeEnv(
 	return { incoming, outgoing }
 }
 
-const noop = () => undefined
-
-/**
- * The request `@hono/node-server` creates for `env.incoming`, captured from
- * its listener; the response it waits for never settles.
- */
-function createNodeServerRequest(env: ReturnType<typeof createChunkedNodeEnv>) {
-	let request: Request | undefined
-	const listener = getRequestListener(
-		created => {
-			request = created
-			return new Promise<Response>(noop)
-		},
-		{ overrideGlobalObjects: false }
-	)
-	listener(env.incoming as never, env.outgoing as never).catch(noop)
-	if (!request) throw new Error('@hono/node-server created no request')
-	return request
-}
-
 /** Sends the `@hono/node-server` request of `env` through the adapter. */
 function postNodeRequest(
 	adapter: HonoAdapter,
 	env: ReturnType<typeof createChunkedNodeEnv>,
-	request = createNodeServerRequest(env)
+	request = createNodeServerRequest(env.incoming, env.outgoing)
 ) {
 	return adapter.hono.request(request, undefined, env)
 }
@@ -389,7 +377,7 @@ describe('single-pass request bodies', () => {
 		})
 		const env = createChunkedNodeEnv(['{"from":', '"node"}'])
 		const iterator = vi.spyOn(env.incoming, 'iterator')
-		const request = createNodeServerRequest(env)
+		const request = createNodeServerRequest(env.incoming, env.outgoing)
 
 		const response = await postNodeRequest(adapter, env, request)
 
@@ -463,7 +451,7 @@ describe('single-pass request bodies', () => {
 		})
 		const env = createChunkedNodeEnv(['{"from":', '"cache"}'])
 		const iterator = vi.spyOn(env.incoming, 'iterator')
-		const request = createNodeServerRequest(env)
+		const request = createNodeServerRequest(env.incoming, env.outgoing)
 		// Reading `body` creates the Fetch request, which then owns the body.
 		expect(request.body).not.toBeNull()
 
@@ -476,7 +464,7 @@ describe('single-pass request bodies', () => {
 
 	test.each([
 		// Past the drain limit: none of it is read.
-		[1, String(1024 * 1024 + 1), true],
+		[1, String(64 * 1024 * 1024 + 1), true],
 		// HTTP/2 ends only the stream.
 		[2, '1000', false],
 	])('refuses a declared length over the limit on Node.js HTTP/%i unread, on IncomingMessage (Content-Length %s)', async (httpVersionMajor, contentLength, connectionClose) => {
@@ -487,7 +475,7 @@ describe('single-pass request bodies', () => {
 		})
 		const pause = vi.spyOn(env.incoming, 'pause')
 		const destroy = vi.spyOn(env.incoming, 'destroy')
-		const request = createNodeServerRequest(env)
+		const request = createNodeServerRequest(env.incoming, env.outgoing)
 
 		const response = await postNodeRequest(adapter, env, request)
 
@@ -511,7 +499,7 @@ describe('single-pass request bodies', () => {
 				'content-length': '1000',
 			})
 			const destroy = vi.spyOn(env.incoming, 'destroy')
-			const request = createNodeServerRequest(env)
+			const request = createNodeServerRequest(env.incoming, env.outgoing)
 
 			const response = await postNodeRequest(adapter, env, request)
 			body.push(Buffer.alloc(1000))
@@ -570,6 +558,180 @@ describe('single-pass request bodies', () => {
 		expect(destroySoon).toHaveBeenCalledOnce()
 	})
 
+	test.each([
+		'inherited',
+		'own',
+	])('puts an %s socket.destroySoon() back after the drain', async kind => {
+		const adapter = createLimitedAdapter(4)
+		const body = new Readable({ read: () => undefined })
+		body.push('{"a":"too long"}')
+		const env = createChunkedNodeEnv([], 1, body)
+		const destroySoon = vi.fn()
+		const socket: { destroySoon: () => void; end: () => void } =
+			kind === 'own'
+				? { destroySoon, end: vi.fn() }
+				: Object.assign(Object.create({ destroySoon }), { end: vi.fn() })
+		const before = Object.getOwnPropertyDescriptor(socket, 'destroySoon')
+		Object.assign(env.incoming, { socket })
+
+		await postNodeRequest(adapter, env)
+		expect(socket.destroySoon).not.toBe(destroySoon)
+		body.push(null)
+		await new Promise(resolve => env.incoming.once('end', resolve))
+
+		expect(Object.getOwnPropertyDescriptor(socket, 'destroySoon')).toEqual(
+			before
+		)
+		expect(socket.destroySoon).toBe(destroySoon)
+		expect(destroySoon).not.toHaveBeenCalled()
+	})
+
+	test('starts the drain only once everything that ends it listens', () => {
+		const env = createChunkedNodeEnv(
+			[],
+			1,
+			new Readable({ read: () => undefined })
+		)
+		const added: string[] = []
+		env.incoming.on('newListener', event => added.push(`incoming ${event}`))
+		env.outgoing.on('newListener', event => added.push(`outgoing ${event}`))
+
+		drainIncoming(env as unknown as NodeRequestEnvironment)
+
+		expect(added.at(-1)).toBe('incoming data')
+		expect(added.slice(0, -1).sort()).toEqual([
+			'incoming close',
+			'incoming end',
+			'incoming error',
+			'outgoing close',
+			'outgoing finish',
+		])
+		env.incoming.destroy()
+	})
+
+	test('counts the drained bytes, not characters, of a body with an encoding set', async () => {
+		const body = new Readable({ read: () => undefined })
+		body.setEncoding('utf8')
+		const env = createChunkedNodeEnv([], 1, body)
+
+		drainIncoming(env as unknown as NodeRequestEnvironment)
+		// 22 Mi characters of 3 bytes each: 66 MiB.
+		body.push('€'.repeat(22 * 1024 * 1024))
+		await new Promise(resolve => setImmediate(resolve))
+
+		expect(env.incoming.listenerCount('data')).toBe(0)
+		expect(env.incoming.isPaused()).toBe(true)
+	})
+
+	test.each([
+		['a declared length', { 'content-length': '1000' }],
+		['a counted body', {}],
+	])('leaves the connection alone when a request middleware put in place of a Node.js GET is over the limit by %s', async (_case, headers) => {
+		const adapter = createLimitedAdapter(4)
+		adapter.use('/echo', (_req: unknown, ctx: Context, next: () => void) => {
+			ctx.req.raw = new Request('http://localhost/echo', {
+				body: 'x'.repeat(1000),
+				headers: { 'content-type': 'text/plain', ...headers },
+				method: 'POST',
+			})
+			next()
+		})
+		adapter.get('/echo', (_req, ctx) => {
+			adapter.reply(ctx, {})
+		})
+		const env = createChunkedNodeEnv(
+			[],
+			1,
+			new Readable({ read: () => undefined }),
+			{}
+		)
+		Object.assign(env.incoming, { method: 'GET' })
+		const destroy = vi.spyOn(env.incoming, 'destroy')
+		const pause = vi.spyOn(env.incoming, 'pause')
+		const resume = vi.spyOn(env.incoming, 'resume')
+
+		const response = await postNodeRequest(adapter, env)
+		env.outgoing.emit('finish')
+
+		expect(response.status).toBe(413)
+		expect(env.outgoing.setHeader).not.toHaveBeenCalled()
+		expect(destroy).not.toHaveBeenCalled()
+		expect(pause).not.toHaveBeenCalled()
+		expect(resume).not.toHaveBeenCalled()
+	})
+
+	test('leaves the connection of a native Request without a body alone', async () => {
+		const adapter = createLimitedAdapter(4)
+		const env = createChunkedNodeEnv(['too long'])
+		const destroy = vi.spyOn(env.incoming, 'destroy')
+
+		const response = await adapter.hono.request(
+			'/echo',
+			{ headers: { 'content-length': '1000' }, method: 'POST' },
+			env
+		)
+		env.outgoing.emit('finish')
+
+		expect(response.status).toBe(413)
+		expect(env.outgoing.setHeader).not.toHaveBeenCalled()
+		expect(destroy).not.toHaveBeenCalled()
+	})
+
+	test('trusts the framing Content-Length over an edited one with bodyLimit: false', async () => {
+		const adapter = new HonoAdapter({ bodyLimit: false })
+		adapter.initHttpServer({})
+		adapter.post('/echo', (req, ctx) => {
+			adapter.reply(ctx, { body: getNestHonoRequest(req).body })
+		})
+		const env = createChunkedNodeEnv(['{"a":1}'], 1, undefined, {
+			'content-length': '7',
+		})
+		const request = createNodeServerRequest(env.incoming, env.outgoing)
+		request.headers.set('content-length', '9007199254740993')
+
+		const response = await postNodeRequest(adapter, env, request)
+
+		await expect(response.json()).resolves.toEqual({ body: { a: 1 } })
+	})
+
+	test('keeps middleware edits to req.headers when the unread copy is created', async () => {
+		const adapter = new HonoAdapter()
+		adapter.initHttpServer({})
+		adapter.hono.use('/echo', async (ctx, next) => {
+			const { headers } = getNestRequest(ctx.req) as unknown as HeadersRequest
+			headers['x-custom'] = 'added-in-middleware'
+			await next()
+		})
+		const seen: unknown[] = []
+		adapter.post('/echo', (req, ctx) => {
+			const request = req as unknown as HeadersRequest
+			const before = request.headers
+			const wasPending = getState(ctx).pendingRawRequest !== undefined
+			const isPending = () => getState(ctx).pendingRawRequest !== undefined
+			seen.push(before['x-custom'], wasPending)
+			expect(ctx.req.raw).toBeInstanceOf(Request)
+			seen.push(request.headers['x-custom'], isPending())
+			expect(request.headers).toBe(before)
+			ctx.req.raw = new Request(ctx.req.raw, { headers: { 'x-new': 'yes' } })
+			seen.push(request.headers['x-custom'], request.headers['x-new'])
+			adapter.reply(ctx, {})
+		})
+
+		const response = await postChunks(adapter, '/echo', [
+			encoder.encode('{"a":1}'),
+		])
+
+		expect(response.status).toBe(200)
+		expect(seen).toEqual([
+			'added-in-middleware',
+			true,
+			'added-in-middleware',
+			false,
+			undefined,
+			'yes',
+		])
+	})
+
 	test('destroys a Node.js HTTP/1.x body over the limit that does not end soon after the response', async () => {
 		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
 		try {
@@ -600,7 +762,7 @@ describe('single-pass request bodies', () => {
 		const destroy = vi.spyOn(env.incoming, 'destroy')
 
 		const response = await postNodeRequest(adapter, env)
-		body.push(Buffer.alloc(1024 * 1024 + 1))
+		body.push(Buffer.alloc(64 * 1024 * 1024 + 1))
 		await new Promise(resolve => setImmediate(resolve))
 
 		expect(response.status).toBe(413)
