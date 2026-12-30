@@ -164,9 +164,13 @@ function buildResponse(ctx: Context, body?: unknown): BuiltResponse {
 	const finalized = (ctx as FinalizableContext)[FINALIZED_RESPONSE]
 	if (body === undefined && finalized) return fromElsewhere(finalized.response)
 
-	if (body === undefined && ctx.res && ctx.res.body !== null) {
+	// A finalized response without a body (a redirect, a `204`) is a reply too,
+	// such as one of a mounted Hono route behind `app.use()` middleware.
+	if (
+		body === undefined &&
+		(ctx.finalized || (ctx.res && ctx.res.body !== null))
+	)
 		return fromElsewhere(ctx.res)
-	}
 
 	const directResponse = buildDirectResponse(
 		ctx,
@@ -203,7 +207,9 @@ const contextsWithHeaders = new WeakSet<Context>()
  * records it, so object replies read the `Content-Type` before serializing
  * instead of after. A finalized response is never changed in place: a raw
  * Hono handler may return one shared between requests, or one with immutable
- * headers (`Response.redirect()`). A copy with the header replaces it.
+ * headers (`Response.redirect()`). A copy with the header replaces it. Once
+ * its body is being sent it cannot be copied, and its headers are already on
+ * their way, so a late write (a timer, a callback nothing awaited) is ignored.
  */
 export function writeResponseHeader(
 	ctx: Context,
@@ -213,6 +219,7 @@ export function writeResponseHeader(
 ) {
 	contextsWithHeaders.add(ctx)
 	const response = ctx.res
+	if (ctx.finalized && (response.bodyUsed || response.body?.locked)) return
 	const headers = ctx.finalized
 		? new Headers(response.headers)
 		: response.headers

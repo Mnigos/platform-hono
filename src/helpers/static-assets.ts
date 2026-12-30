@@ -100,14 +100,28 @@ function isInside(path: string, root: string) {
 	)
 }
 
+/** A path after following symlinks; `undefined` when it does not exist. */
+async function getRealPath(path: string) {
+	try {
+		return await realpath(path)
+	} catch {
+		return
+	}
+}
+
+/** Whether a file, after following symlinks, is inside the real root. */
+async function containsFile(realRoot: string, path: string) {
+	const file = await getRealPath(path)
+	return file !== undefined && isInside(file, realRoot)
+}
+
 /**
- * The asset root, resolved lexically once and through symlinks on first
- * use, inside a request, and again when a file is not inside it: a deploy may
- * point a symlinked root (`/app/current`) at another directory.
+ * The asset root, resolved lexically once, and through symlinks for every
+ * request: a deploy may point a symlinked root (`/app/current`) at another
+ * directory, whose links back to the previous one lead outside the root.
  */
 class StaticRoot {
 	readonly path: string
-	private realPath?: string
 	private readonly resolvedPath: string
 
 	constructor(path: string) {
@@ -119,21 +133,11 @@ class StaticRoot {
 		return isInside(resolve(path), this.resolvedPath)
 	}
 
-	/** Whether a file, after following symlinks, is inside the real root. */
-	async containsFile(path: string) {
-		try {
-			// The resolved root: `realpath('')` fails, while `''` means the
-			// working directory.
-			this.realPath ??= await realpath(this.resolvedPath)
-			const file = await realpath(path)
-			if (isInside(file, this.realPath)) return true
-			const current = await realpath(this.resolvedPath)
-			if (current === this.realPath) return false
-			this.realPath = current
-			return isInside(file, current)
-		} catch {
-			return false
-		}
+	/** The directory the root points at now, for one request's checks. */
+	getRealRoot() {
+		// The resolved root: `realpath('')` fails, while `''` means the
+		// working directory.
+		return getRealPath(this.resolvedPath)
 	}
 }
 
@@ -165,14 +169,14 @@ function isCompressible(file: string) {
 async function containsPrecompressedFiles(
 	ctx: Context,
 	file: string,
-	root: StaticRoot
+	realRoot: string
 ) {
 	if (!isCompressible(file)) return true
 	const accepted = getAcceptedEncodings(ctx)
 	for (const [encoding, extension] of PRECOMPRESSED_FILES) {
 		if (!accepted.has(encoding)) continue
 		const sidecar = file + extension
-		if ((await getStats(sidecar)) && !(await root.containsFile(sidecar)))
+		if ((await getStats(sidecar)) && !(await containsFile(realRoot, sidecar)))
 			return false
 	}
 	return true
@@ -197,7 +201,8 @@ function getRequestPath(ctx: Context, options: ServeStaticOptions) {
  * it, resolving the path as it does: the dotfiles policy, then lexical
  * containment, then, for an existing file, the directory index file (also
  * under the dotfiles policy), and every precompressed sidecar it could pick,
- * containment after following symlinks. A file that does not exist is left
+ * containment after following symlinks. All of them are compared with the root
+ * as it was resolved once for this request. A file that does not exist is left
  * to `serveStatic()`, which answers not found.
  */
 async function checkStaticFile(
@@ -221,10 +226,12 @@ async function checkStaticFile(
 		stats = await getStats(file)
 	}
 	if (!stats) return 'serve'
-	if (!(await root.containsFile(file))) return 'skip'
+	const realRoot = await root.getRealRoot()
+	if (realRoot === undefined || !(await containsFile(realRoot, file)))
+		return 'skip'
 	if (
 		options.precompressed &&
-		!(await containsPrecompressedFiles(ctx, file, root))
+		!(await containsPrecompressedFiles(ctx, file, realRoot))
 	)
 		return 'skip'
 	return 'serve'

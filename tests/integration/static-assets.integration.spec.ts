@@ -340,6 +340,52 @@ describe('static assets with an empty root', () => {
 })
 
 describe('static assets with a symlinked root', () => {
+	test('block a link back to the previous release from the first request after a switch', async () => {
+		const directory = await mkdtemp(join(tmpdir(), 'hono-static-previous-'))
+		const current = join(directory, 'current')
+		for (const release of ['r1', 'r2']) {
+			await mkdir(join(directory, release))
+			await writeFile(join(directory, release, 'file.txt'), release)
+			await writeFile(join(directory, release, 'app.js'), release)
+		}
+		await symlink(
+			join(directory, 'r1', 'file.txt'),
+			join(directory, 'r2', 'previous.txt')
+		)
+		await symlink(
+			join(directory, 'r1', 'app.js'),
+			join(directory, 'r2', 'app.js.gz')
+		)
+		await symlink(join(directory, 'r1'), current)
+		const app = await startApp(new HonoAdapter(), {}, nestApp => {
+			nestApp.useStaticAssets(current, { precompressed: true })
+		})
+		try {
+			expect(await get(app.baseUrl, '/file.txt')).toMatchObject({
+				body: 'r1',
+				status: 200,
+			})
+
+			await symlink(join(directory, 'r2'), join(directory, 'next'))
+			await rename(join(directory, 'next'), current)
+
+			// Nothing else may be requested before this one.
+			expect(await get(app.baseUrl, '/previous.txt')).toMatchObject({
+				status: 404,
+			})
+			expect(await get(app.baseUrl, '/app.js', 'gzip')).toMatchObject({
+				status: 404,
+			})
+			expect(await get(app.baseUrl, '/file.txt')).toMatchObject({
+				body: 'r2',
+				status: 200,
+			})
+		} finally {
+			await app.close()
+			await rm(directory, { force: true, recursive: true })
+		}
+	})
+
 	test('follow the root to another release, and still block links out of it', async () => {
 		const directory = await mkdtemp(join(tmpdir(), 'hono-static-release-'))
 		const current = join(directory, 'current')
