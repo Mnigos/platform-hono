@@ -5,7 +5,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+ssh://git@github.com/Mnigos/platform-hono.git"
+    "url": "https://github.com/Mnigos/platform-hono.git"
   },
   "bugs": {
     "url": "https://github.com/Mnigos/platform-hono/issues"
