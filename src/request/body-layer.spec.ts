@@ -540,6 +540,27 @@ describe('body layer', () => {
 		await expect(small.json()).resolves.toEqual({ body: '1234' })
 	})
 
+	test('limits incoming.rawBody by its own length behind an overstated Content-Length', async () => {
+		const adapter = createEchoAdapter({}, a => {
+			a.useBodyParser('text', false, { limit: 4 })
+		})
+		adapter.initHttpServer({})
+		const headers = { 'content-length': '8', 'content-type': 'text/plain' }
+
+		const small = await sendNodeRequest(adapter, {
+			headers,
+			rawBody: Buffer.from('123'),
+		})
+		const large = await sendNodeRequest(adapter, {
+			headers,
+			rawBody: Buffer.from('12345678901234'),
+		})
+
+		expect(small.status).toBe(200)
+		await expect(small.json()).resolves.toEqual({ body: '123' })
+		expect(large.status).toBe(413)
+	})
+
 	test('reads the Content-Type of a native Request passed with unrelated Node bindings', async () => {
 		const adapter = createEchoAdapter({}, a => {
 			a.useBodyParser('json', false, { limit: 4 })
@@ -1082,6 +1103,33 @@ describe('body layer', () => {
 
 		expect(large.status).toBe(413)
 		await expect(small.json()).resolves.toEqual({ body: {}, rawBody: '{}' })
+	})
+
+	test.each([
+		['a parsed', undefined],
+		['a skipBodyParserFor', ['/echo']],
+	])('enforces the limit of a rewritten Content-Type on a framed body middleware already read, on %s route', async (_label, skipBodyParserFor) => {
+		const readBodies: string[] = []
+		const adapter = createEchoAdapter({ skipBodyParserFor }, a => {
+			a.hono.use('/echo', async (ctx, next) => {
+				readBodies.push(await ctx.req.raw.text())
+				ctx.req.raw.headers.set('content-type', 'application/json')
+				await next()
+			})
+		})
+		adapter.useBodyParser('json', false, { limit: 4 })
+		adapter.initHttpServer({})
+
+		const response = await sendNodeRequest(adapter, {
+			body: '{"a":1}',
+			headers: { 'content-length': '7', 'content-type': 'text/plain' },
+		})
+
+		expect(readBodies).toEqual(['{"a":1}'])
+		expect(response.status).toBe(413)
+		await expect(response.json()).resolves.toMatchObject({
+			message: expect.stringContaining('Body size exceeded: 4 bytes. Size: 7'),
+		})
 	})
 
 	test('drops the early parsed body of a request middleware replaced under a new Content-Type', async () => {
