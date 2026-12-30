@@ -236,7 +236,13 @@ describe.runIf(isBunRuntime)('Bun idle timeout for streamed responses', () => {
 			])
 
 			expect(lateHeader.headers.get('x-late')).toBe('yes')
-			expect(lateHeader.headers.get('vary')).toBe('Accept, Origin')
+			expect(
+				lateHeader.headers
+					.get('vary')
+					?.split(',')
+					.map(token => token.trim())
+					.sort()
+			).toEqual(['Accept', 'Origin'])
 			for (const response of [parsed, lateHeader, replacedSse]) {
 				expect(response.headers.get('x-frame-options')).toBe('DENY')
 				expect(response.headers.get('access-control-allow-origin')).toBe(ORIGIN)
