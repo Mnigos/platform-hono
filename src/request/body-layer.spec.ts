@@ -1222,6 +1222,47 @@ describe('body layer', () => {
 		expect(useReader).toHaveBeenCalledTimes(1)
 	})
 
+	test('states the counted size of a body already read, not a rewritten Content-Length', async () => {
+		const adapter = createEchoAdapter({}, a => {
+			a.hono.use('*', async (ctx, next) => {
+				ctx.req.raw.headers.set('content-type', 'application/json')
+				ctx.req.raw.headers.set('content-length', '1')
+				await next()
+			})
+		})
+		adapter.useBodyParser('json', false, { limit: 4 })
+		adapter.initHttpServer({})
+
+		const response = await postChunked(adapter, '{"a":123}')
+
+		expect(response.status).toBe(413)
+		await expect(response.json()).resolves.toMatchObject({
+			message:
+				'Body size exceeded: 4 bytes. Size: 9 bytes. Method: POST. Path: /echo',
+		})
+	})
+
+	test('states the framed length of a body, not a rewritten Content-Length', async () => {
+		const adapter = createEchoAdapter()
+		adapter.addSecurityHook(request => {
+			request.raw.headers.set('content-length', '1')
+			return
+		})
+		adapter.useBodyParser('json', false, { limit: 4 })
+		adapter.initHttpServer({})
+
+		const response = await sendNodeRequest(adapter, {
+			body: '{"a":123}',
+			headers: { 'content-length': '9', 'content-type': 'application/json' },
+		})
+
+		expect(response.status).toBe(413)
+		await expect(response.json()).resolves.toMatchObject({
+			message:
+				'Body size exceeded: 4 bytes. Size: 9 bytes. Method: POST. Path: /echo',
+		})
+	})
+
 	test('runs deferred parsing once for a route behind the parse layer', async () => {
 		const adapter = createEchoAdapter({}, a => {
 			a.hono.use('*', (_ctx, next) => next())

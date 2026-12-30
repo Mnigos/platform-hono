@@ -217,6 +217,26 @@ describe('HonoAdapter', () => {
 		expect(stream.destroyed).toBe(true)
 	})
 
+	test('answers HEAD without waiting for an unread clone of the response', async () => {
+		const adapter = new HonoAdapter()
+		const original = new Response('body', {
+			headers: { 'x-cloned': 'yes' },
+			status: 202,
+		})
+		const clone = original.clone()
+
+		adapter.get('/cloned', async (_req, ctx) => {
+			await adapter.reply(ctx, original)
+		})
+
+		const response = await adapter.hono.request('/cloned', { method: 'HEAD' })
+
+		expect(response.status).toBe(202)
+		expect(response.headers.get('x-cloned')).toBe('yes')
+		expect(response.body).toBeNull()
+		await expect(clone.text()).resolves.toBe('body')
+	})
+
 	test('emits request close when the client socket disconnects', async () => {
 		const adapter = new HonoAdapter()
 		const socket = new EventEmitter()

@@ -128,11 +128,23 @@ function getEffectiveLimit(
 }
 
 /**
+ * The body size an error message can state: the bytes already read, or the
+ * length the transport framed the body by. A `Content-Length` middleware or a
+ * native request set proves nothing about the body, so it is not reported.
+ */
+function getKnownBodySize(ctx: Context) {
+	const buffered = getExistingState(ctx)?.bufferedBody
+	if (buffered) return buffered.byteLength
+	if (!hasTrustedFraming(ctx)) return
+	return parseContentLength(getFramingHeader(ctx, 'content-length', true))
+}
+
+/**
  * The error message of a `useBodyParser()` limit, as Hono's body limit
  * middleware reports it.
  */
 function getParserLimitMessage(ctx: Context, maxSize: number) {
-	return `Body size exceeded: ${maxSize} bytes. Size: ${getCurrentRequestHeader(ctx, 'content-length') ?? 'unknown'} bytes. Method: ${ctx.req.method}. Path: ${ctx.req.path}`
+	return `Body size exceeded: ${maxSize} bytes. Size: ${getKnownBodySize(ctx) ?? 'unknown'} bytes. Method: ${ctx.req.method}. Path: ${ctx.req.path}`
 }
 
 function enforceRawBodyLimit(
