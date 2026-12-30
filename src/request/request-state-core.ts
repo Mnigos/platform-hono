@@ -187,8 +187,11 @@ export function getCurrentRequest(state: RequestState) {
  * Recomputes request metadata after `ctx.req.raw` was replaced, for example
  * by middleware that rewrites the URL. A body the adapter parsed from the
  * previous request no longer describes this one and is dropped, so it is
- * parsed again from the replacement. The original transport request stays
- * in `state.rawRequest` for runtime APIs such as Bun's `requestIP()`.
+ * parsed again from the replacement. The same goes for a body Hono cached when
+ * middleware read it with `ctx.req.json()` and the like, unless the
+ * replacement itself was read: the cache may then hold its only copy. The
+ * original transport request stays in `state.rawRequest` for runtime APIs such
+ * as Bun's `requestIP()`.
  */
 function adoptReplacedRequest(state: RequestState, rawRequest: Request) {
 	state.currentRaw = rawRequest === state.rawRequest ? undefined : rawRequest
@@ -196,6 +199,7 @@ function adoptReplacedRequest(state: RequestState, rawRequest: Request) {
 	state.method = rawRequest.method
 	state.pathname = getUrlPathname(rawRequest.url)
 	state.skipBodyParser = undefined
+	if (!rawRequest.bodyUsed) state.ctx.req.bodyCache = {}
 	const req = getNestHonoRequest(state.ctx.req)
 	req.baseUrl = state.pathname
 	if (state.adapterBody !== undefined && req.body === state.adapterBody)

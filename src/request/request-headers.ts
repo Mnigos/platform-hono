@@ -9,10 +9,19 @@ import type { NodeSocketLike } from './socket-bridge'
 
 type Listener = (...args: unknown[]) => void
 
+const MEDIA_TYPE_START_REGEX =
+	/\s*[!#$%&'*+.^_`|~0-9A-Za-z-]+\/[!#$%&'*+.^_`|~0-9A-Za-z-]+\s*(?:[;"]|$)/y
+const PARAMETER_END_REGEX = /\s*(?:;|$)/y
+
 export interface NodeIncoming {
 	headers: Record<string, string | string[] | undefined>
 	httpVersionMajor?: number
 	on: (event: string, listener: Listener) => unknown
+	/**
+	 * A body a wrapper buffered before `@hono/node-server`, which serves it
+	 * instead of the bytes on the connection.
+	 */
+	rawBody?: unknown
 	rawHeaders?: string[]
 	socket?: NodeSocketLike & { remoteAddress?: string }
 }
@@ -97,23 +106,29 @@ export function readTransportFramingHeader(
  * longer than the declared `Content-Length`. HTTP/2 requests on Node.js are
  * not framed: a stream can send more DATA than its `Content-Length`. Neither
  * is a request only passed on with the server's bindings, such as one a
- * wrapped `hono.fetch` built around a decompressed body. Those bodies are
- * counted, like those of direct `hono.fetch()` or `hono.request()` calls.
+ * wrapped `hono.fetch` built around a decompressed body, or one whose body a
+ * wrapper put on `incoming.rawBody`, which can differ from the bytes on the
+ * connection. Those bodies are counted, like those of direct `hono.fetch()`
+ * or `hono.request()` calls.
  */
 export function isTransportFramed({ incoming, rawRequest }: RequestState) {
 	if (incoming)
-		return incoming.httpVersionMajor === 1 && ownsIncoming(rawRequest, incoming)
+		return (
+			incoming.httpVersionMajor === 1 &&
+			incoming.rawBody === undefined &&
+			ownsIncoming(rawRequest, incoming)
+		)
 	return isBunServerRequest(rawRequest)
 }
 
 /**
  * Whether the request can carry a body. Only an unchanged HTTP/1.x request
  * `@hono/node-server` created for this `incoming` proves a missing body by
- * its headers (no `Content-Length` or `Transfer-Encoding`). An unchanged
- * HTTP/2 request on
- * Node.js always may have one: a stream can carry DATA frames without either
- * header, also for `GET` and `HEAD`, whose Fetch `body` `@hono/node-server`
- * leaves `null`. Other requests, `Bun.serve` ones included, are checked by
+ * its headers (no `Content-Length` or `Transfer-Encoding`), and only without
+ * an `incoming.rawBody`, which those headers do not describe. An unchanged
+ * HTTP/2 request on Node.js always may have one: a stream can carry DATA
+ * frames without either header, also for `GET` and `HEAD`, whose Fetch `body`
+ * `@hono/node-server` leaves `null`. Other requests, `Bun.serve` ones included, are checked by
  * their body stream.
  */
 export function mayHaveRequestBody(state: RequestState) {
@@ -121,7 +136,8 @@ export function mayHaveRequestBody(state: RequestState) {
 	const currentRequest = state.ctx.req.raw
 	if (currentRequest !== rawRequest || incoming === undefined)
 		return currentRequest.body !== null
-	if (incoming.httpVersionMajor !== 1) return true
+	if (incoming.httpVersionMajor !== 1 || incoming.rawBody !== undefined)
+		return true
 	const { headers } = incoming
 	if (headers['transfer-encoding'] !== undefined) return true
 	const contentLength = headers['content-length']
@@ -171,24 +187,37 @@ export function hasDuplicateContentType(
  * Whether a header value has a comma outside a quoted string, where `\`
  * escapes the next character. A quote that never closes quotes nothing, so a
  * comma after it counts, escaped or not: it can be where Fetch joined the
- * next header to an unterminated one.
+ * next header to an unterminated one. The next header can also bring the
+ * quote that closes it. A quoted comma therefore counts as well when a media
+ * type follows it (`a=", text/plain; b="`), or when the closing quote does not
+ * end the parameter (`a="open, text/plain; b="c"`).
  */
 function hasUnquotedComma(value: string) {
 	if (!value.includes(',')) return false
 	let escaped = false
 	let quoted = false
 	let hasCommaInQuote = false
-	for (const char of value) {
+	for (let index = 0; index < value.length; index += 1) {
+		const char = value[index]
 		if (char === ',') {
-			if (!quoted) return true
+			if (!quoted || matchesAt(MEDIA_TYPE_START_REGEX, value, index + 1))
+				return true
 			hasCommaInQuote = true
 			escaped = false
 		} else if (escaped) escaped = false
 		else if (quoted && char === '\\') escaped = true
 		else if (char === '"') {
+			if (hasCommaInQuote && !matchesAt(PARAMETER_END_REGEX, value, index + 1))
+				return true
 			quoted = !quoted
 			hasCommaInQuote = false
 		}
 	}
 	return quoted && hasCommaInQuote
+}
+
+/** Whether a sticky `regex` matches `value` at `index`. */
+function matchesAt(regex: RegExp, value: string, index: number) {
+	regex.lastIndex = index
+	return regex.test(value)
 }

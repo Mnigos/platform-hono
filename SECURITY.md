@@ -42,14 +42,17 @@ details in public discussions.
   `multipartLimits` are enforced before the body is parsed.
 - A `Content-Length` proves a body's size only on the request the server
   created. The body of any other request, such as one a wrapped `hono.fetch`
-  built around a decompressed body, is counted. The length is the one the
+  built around a decompressed body, is counted, and so is a body a wrapper
+  put on Node's `incoming.rawBody`. The length is the one the
   client sent: middleware that edits `Content-Length` or `Transfer-Encoding`
   on the request does not change how its body is limited.
 - HTTP/2 request bodies on Node.js are always counted, also for `GET` and
   `HEAD` and when `Content-Length` is declared.
 - `bun.maxRequestBodySize` is checked by Bun against the declared
   `Content-Length` on the supported Bun 1.3 releases. Streamed (chunked)
-  bodies rely on the adapter's `bodyLimit` and `requestSizeLimits`.
+  bodies rely on the adapter's `bodyLimit` and `requestSizeLimits`. Bun 1.4
+  also answers a chunked body above it with its own `413`, and a handler
+  already reading that body has its read rejected.
 
 Responses the server sends before a Hono context exists (the Node.js request
 target `400`, the Bun URL `400`, Bun's `500` error handler, and Bun's own 413
