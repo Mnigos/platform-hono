@@ -107,16 +107,22 @@ export class ParserRegistry {
 	}
 
 	/**
+	 * Applies the app-wide `rawBody: true` to every parser registered so far
+	 * or later, custom media types included. It does not depend on the default
+	 * parsers, so `bodyParser: false` keeps it for the explicit ones.
+	 */
+	enableRawBodyForAll() {
+		this.rawBodyForAll = true
+		for (const entry of this.entryList) entry.rawBody = true
+	}
+
+	/**
 	 * Registers the missing default parser types through `useBodyParser`
-	 * (the adapter's method, so overrides and spies see every type). The
-	 * app-wide `rawBody` also applies to every explicit registration, custom
-	 * media types included, which otherwise keep their own settings.
+	 * (the adapter's method, so overrides and spies see every type).
+	 * Explicit registrations keep their own settings, except for `rawBody`.
 	 */
 	registerDefaults(rawBody: boolean, useBodyParser: UseBodyParser) {
-		if (rawBody) {
-			this.rawBodyForAll = true
-			for (const entry of this.entryList) entry.rawBody = true
-		}
+		if (rawBody) this.enableRawBodyForAll()
 		const missingTypes = DEFAULT_PARSER_TYPES.filter(
 			type => !this.entries.has(getCanonicalParserType(type))
 		)

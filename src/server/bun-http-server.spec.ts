@@ -1,6 +1,9 @@
 import { EventEmitter } from 'node:events'
 import { Server as TlsServer } from 'node:tls'
-import { isBunServerRequest } from '../helpers/bun-server'
+import {
+	getBunFramingSnapshot,
+	isBunServerRequest,
+} from '../helpers/bun-server'
 import { BunHttpServer, toBunTlsOptions } from './bun-http-server'
 
 interface FakeBunServer {
@@ -295,6 +298,24 @@ describe('BunHttpServer request boundary', () => {
 
 		expect(isBunServerRequest(request)).toBe(true)
 		expect(isBunServerRequest(new Request(request))).toBe(false)
+	})
+
+	test('keeps the framing headers a request arrived with', () => {
+		const { serveOptions } = getServeOptions()
+		const request = new Request('http://localhost/a', {
+			body: '123456789',
+			headers: { 'content-length': '9' },
+			method: 'POST',
+		})
+
+		serveOptions.fetch(request, {})
+		request.headers.set('content-length', '1')
+		request.headers.set('transfer-encoding', 'chunked')
+
+		expect(getBunFramingSnapshot(request)).toEqual({
+			contentLength: '9',
+			transferEncoding: null,
+		})
 	})
 
 	test('checks a common Host without parsing the URL', () => {

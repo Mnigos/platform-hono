@@ -305,6 +305,7 @@ export class HonoAdapter extends AbstractHttpAdapter<
 		// three-layer fast path.
 		if (this.hono.routes.length > ADAPTER_LAYER_COUNT)
 			this.hono.use(this.bodyLayer.createParseLayer())
+		if (options.rawBody) this.parsers.enableRawBodyForAll()
 		if (options.bodyParser !== false)
 			this.registerDefaultParsers(options.rawBody ?? false)
 

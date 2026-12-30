@@ -7,15 +7,14 @@ import { getResponseHeaders } from '../response/sse-bridge'
 import { defineOwnAccessors, isAdapterContext } from './request-accessors'
 import {
 	getNodeBindings,
-	getRequestHeader,
 	isTransportFramed,
 	type NodeIncoming,
-	readRequestHeader,
 } from './request-headers'
 import {
 	getExistingState,
 	getSocketBridge,
 	getUrlPathname,
+	isOriginalRequest,
 	type Listener,
 	REQUEST_STATE,
 	type RequestState,
@@ -140,30 +139,6 @@ export function shouldSkipBodyParser(state: RequestState) {
 		isPathMatch(state.pathname, path)
 	)
 	return state.skipBodyParser
-}
-
-/**
- * Whether `ctx.req.raw` is still the request the server received. Requests
- * replaced by middleware (or created by the adapter after parsing) were never
- * framed by the runtime, so their bodies must be counted.
- */
-function isOriginalRequest(state: RequestState) {
-	return !state.pendingRawRequest && state.ctx.req.raw === state.rawRequest
-}
-
-/**
- * Reads a header of the current request: from Node's parsed headers while the
- * original request is in place, from the replacement request otherwise.
- */
-export function getCurrentRequestHeader(ctx: Context, name: string) {
-	const state = getExistingState(ctx)
-	if (!state) return getRequestHeader(ctx, name)
-	if (isOriginalRequest(state))
-		return readRequestHeader(state.rawRequest, state.incoming, name)
-	const request = state.pendingRawRequest
-		? (state.currentRaw ?? state.rawRequest)
-		: ctx.req.raw
-	return request.headers.get(name) ?? undefined
 }
 
 /**

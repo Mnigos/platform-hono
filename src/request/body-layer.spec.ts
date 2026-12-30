@@ -7,10 +7,12 @@ import {
 	RequestMethod,
 } from '@nestjs/common'
 import { type Context, Hono } from 'hono'
+import { createNodeServerRequest } from '../../tests/fixtures/node-server-request'
 import type { Nest12ApplicationOptions } from '../helpers/nest-12'
 import { getNestHonoRequest } from '../helpers/request'
 import { HonoAdapter } from '../hono-adapter'
 import type { HonoAdapterOptions } from '../options'
+import { hasFetchHeaders } from '../server/node-internals'
 import { ParserRegistry } from './parser-registry'
 
 interface CapturedBody {
@@ -80,6 +82,40 @@ function createNodeEnv(
 		}),
 		outgoing: new EventEmitter(),
 	}
+}
+
+interface NodeRequestOptions {
+	body?: string
+	headers: Record<string, string>
+	method?: string
+	path?: string
+	rawHeaders?: string[]
+}
+
+/** Sends the HTTP/1.x request `@hono/node-server` creates for `headers`. */
+function sendNodeRequest(
+	adapter: HonoAdapter,
+	{
+		body,
+		headers,
+		method = 'POST',
+		path = '/echo',
+		rawHeaders = Object.entries(headers).flat(),
+	}: NodeRequestOptions
+) {
+	const chunks = body === undefined ? [] : [Buffer.from(body)]
+	const incoming = Object.assign(Readable.from(chunks), {
+		headers: { host: 'localhost', ...headers },
+		httpVersionMajor: 1,
+		method,
+		rawHeaders: ['Host', 'localhost', ...rawHeaders],
+		url: path,
+	})
+	const outgoing = Object.assign(new EventEmitter(), { setHeader: vi.fn() })
+	return adapter.hono.request(createNodeServerRequest(incoming), undefined, {
+		incoming,
+		outgoing,
+	})
 }
 
 describe('body layer', () => {
@@ -346,29 +382,67 @@ describe('body layer', () => {
 			'content-type': 'application/json',
 		}
 
-		const duplicate = await postText(
-			adapter,
-			'{}',
-			'application/json',
-			createNodeEnv(headers, 1, [
+		const duplicate = await sendNodeRequest(adapter, {
+			body: '{}',
+			headers,
+			rawHeaders: [
 				'Content-Type',
 				'application/json',
 				'CONTENT-TYPE',
 				'text/plain',
-			])
-		)
-		const single = await postText(
-			adapter,
-			'{}',
-			'application/json',
-			createNodeEnv(headers, 1, ['Content-Type', 'application/json'])
-		)
+			],
+		})
+		const single = await sendNodeRequest(adapter, { body: '{}', headers })
 
 		expect(duplicate.status).toBe(400)
 		await expect(duplicate.json()).resolves.toMatchObject({
 			message: 'Duplicate Content-Type header',
 		})
 		expect(single.status).toBe(200)
+	})
+
+	test('reads the Content-Type of a native Request passed with unrelated Node bindings', async () => {
+		const adapter = createEchoAdapter({}, a => {
+			a.useBodyParser('json', false, { limit: 4 })
+		})
+		adapter.initHttpServer({})
+		const env = createNodeEnv(
+			{ 'content-length': '2', 'content-type': 'text/plain' },
+			1,
+			['Content-Type', 'text/plain', 'Content-Type', 'text/html']
+		)
+
+		const large = await postText(adapter, '{"a":123}', 'application/json', env)
+		const small = await postText(adapter, '{}', 'application/json', env)
+
+		expect(large.status).toBe(413)
+		// The second Content-Type of the bindings is not this request's.
+		expect(small.status).toBe(200)
+		await expect(small.json()).resolves.toEqual({ body: {} })
+	})
+
+	test('creates no Fetch Headers for deferred parsing when middleware read none', async () => {
+		const adapter = createEchoAdapter({}, a => {
+			a.hono.use('*', (_ctx, next) => next())
+		})
+		let created: boolean | undefined
+		adapter.initHttpServer({})
+		adapter.hono.use('/upload', async (ctx, next) => {
+			created = hasFetchHeaders(ctx.req.raw)
+			await next()
+		})
+		adapter.post('/upload', (_req, ctx) => {
+			adapter.reply(ctx, 'ok')
+		})
+
+		const response = await sendNodeRequest(adapter, {
+			body: 'x',
+			headers: { 'content-length': '1', 'content-type': 'image/png' },
+			path: '/upload',
+		})
+
+		expect(response.status).toBe(200)
+		expect(created).toBe(false)
 	})
 
 	test('counts an HTTP/2 body without Content-Length against bodyLimit', async () => {
@@ -430,12 +504,16 @@ describe('body layer', () => {
 			bodyLimit: Number.MAX_SAFE_INTEGER,
 		})
 		adapter.initHttpServer({})
-		const env = createNodeEnv(
-			{ 'content-length': '9007199254740993', 'content-type': 'text/plain' },
-			1
-		)
+		const headers = {
+			'content-length': '9007199254740993',
+			'content-type': 'text/plain',
+		}
 
-		const response = await postText(adapter, 'x', 'text/plain', env)
+		const response = await adapter.hono.request('/echo', {
+			body: 'x',
+			headers,
+			method: 'POST',
+		})
 
 		expect(response.status).toBe(413)
 	})
@@ -575,6 +653,23 @@ describe('body layer', () => {
 	})
 
 	test.each([
+		'before',
+		'after',
+	])('applies an app-wide rawBody with bodyParser: false to a parser registered %s initHttpServer', async order => {
+		const adapter = createEchoAdapter()
+		const register = () => adapter.useBodyParser('text/csv', false)
+		if (order === 'before') register()
+		adapter.initHttpServer({ bodyParser: false, rawBody: true })
+		if (order === 'after') register()
+
+		const csv = await postText(adapter, 'a,b', 'text/csv')
+		const json = await postText(adapter, '{"a":1}', 'application/json')
+
+		await expect(csv.json()).resolves.toEqual({ body: 'a,b', rawBody: 'a,b' })
+		await expect(json.json()).resolves.toEqual({})
+	})
+
+	test.each([
 		'0',
 		'2',
 	])('counts a native Request passed with HTTP/1.x bindings declaring Content-Length: %s', async contentLength => {
@@ -702,16 +797,17 @@ describe('body layer', () => {
 			headers: { 'content-type': 'application/x-custom, text/x-other' },
 			method: 'DELETE',
 		})
-		const headJson = await adapter.hono.request(
-			'/item',
-			{ headers: { 'content-type': 'application/json' }, method: 'HEAD' },
-			createNodeEnv({ 'content-type': 'application/json' }, 1, [
+		const headJson = await sendNodeRequest(adapter, {
+			headers: { 'content-type': 'application/json' },
+			method: 'HEAD',
+			path: '/item',
+			rawHeaders: [
 				'Content-Type',
 				'application/json',
 				'Content-Type',
 				'text/plain',
-			])
-		)
+			],
+		})
 
 		expect(bodyless.status).toBe(200)
 		expect(headJson.status).toBe(400)
@@ -832,16 +928,17 @@ describe('body layer', () => {
 			adapter.reply(ctx, undefined, 204)
 		})
 
-		const response = await adapter.hono.request(
-			'/item',
-			{ headers: { 'content-type': 'application/json' }, method: 'HEAD' },
-			createNodeEnv({ 'content-type': 'application/json' }, 1, [
+		const response = await sendNodeRequest(adapter, {
+			headers: { 'content-type': 'application/json' },
+			method: 'HEAD',
+			path: '/item',
+			rawHeaders: [
 				'Content-Type',
 				'application/json',
 				'Content-Type',
 				'text/plain',
-			])
-		)
+			],
+		})
 
 		expect(adapter.hono.routes.length).toBeGreaterThan(2)
 		expect(response.status).toBe(400)
