@@ -532,11 +532,22 @@ describe('single-pass request bodies', () => {
 		const app = await startLazyApp({}, { forceCloseConnections: true })
 		try {
 			const body = new Uint8Array(size * 1024 * 1024)
+			// Bun 1.3's `fetch()` client reuses a keep-alive socket even after an
+			// unread 413 response with `Connection: close`, so the trailing body
+			// bytes from a large upload desync the next request into a 400 on
+			// Bun.serve (fixed in Bun 1.4). Ask the client for a fresh connection
+			// on Bun 1.3; Node tests the real default keep-alive client path.
+			const headers: Record<string, string> = isBun
+				? {
+						connection: 'close',
+						'content-type': 'application/octet-stream',
+					}
+				: { 'content-type': 'application/octet-stream' }
 			// Several times: the lost response depended on timing.
 			for (let attempt = 0; attempt < 5; attempt += 1) {
 				const response = await fetch(`${app.baseUrl}/echo`, {
 					body,
-					headers: { 'content-type': 'application/octet-stream' },
+					headers,
 					method: 'POST',
 				})
 				expect(response.status).toBe(413)
