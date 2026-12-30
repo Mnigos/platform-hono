@@ -26,15 +26,23 @@ describe('suspendBunIdleTimeout', () => {
 		])
 	})
 
-	test('leaves the restore to the first caller for the same request', () => {
+	test.each([
+		['first', [0, 1]],
+		['last', [1, 0]],
+	] as const)('restores once both streams of a request ended when the %s one ends first', (_name, [
+		earlier,
+		later,
+	]) => {
 		const server = createBunServer()
 		const { ctx, raw } = createBunContext(server)
 		setBunIdleTimeout(server, 30)
 
-		const restore = suspendBunIdleTimeout(ctx)
+		const restores = [suspendBunIdleTimeout(ctx), suspendBunIdleTimeout(ctx)]
+		restores[earlier]?.()
+		restores[earlier]?.()
 
-		expect(suspendBunIdleTimeout(ctx)).toBeUndefined()
-		restore?.()
+		expect(server.timeout.mock.calls).toEqual([[raw, 0]])
+		restores[later]?.()
 		expect(server.timeout.mock.calls).toEqual([
 			[raw, 0],
 			[raw, 30],

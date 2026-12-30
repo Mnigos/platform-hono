@@ -11,6 +11,12 @@ interface BunFramingSnapshot {
 	transferEncoding: string | null
 }
 
+/** The idle timeout each `Bun.serve` server applies, in seconds. */
+const idleTimeouts = new WeakMap<object, number>()
+
+/** How many streams keep the idle timeout of a request lifted. */
+const suspensionCounts = new WeakMap<Request, number>()
+
 /** The requests `Bun.serve` created for a `BunHttpServer`. */
 const framingSnapshots = new WeakMap<Request, BunFramingSnapshot>()
 
@@ -43,10 +49,6 @@ export function isBunServerRequest(request: Request) {
 	return framingSnapshots.has(request)
 }
 
-/** The idle timeout each `Bun.serve` server applies, in seconds. */
-const IDLE_TIMEOUTS = new WeakMap<object, number>()
-const SUSPENDED_REQUESTS = new WeakSet<Request>()
-
 /**
  * Returns the `Bun.serve` server Hono receives as `env` when the adapter runs
  * on Bun, or `undefined` on the `@hono/node-server` path.
@@ -62,7 +64,7 @@ export function getBunServer(ctx: Context) {
  * which `suspendBunIdleTimeout` restores once a stream ends.
  */
 export function setBunIdleTimeout(server: object, seconds: number) {
-	IDLE_TIMEOUTS.set(server, seconds)
+	idleTimeouts.set(server, seconds)
 }
 
 /**
@@ -70,25 +72,28 @@ export function setBunIdleTimeout(server: object, seconds: number) {
  * nothing for longer than `idleTimeout` is not cut. Bun keeps the lifted
  * timeout on the keep-alive connection after the response, so call the
  * returned function before the stream closes to restore the server's timeout;
- * Bun ignores it once the response has completed. Returns nothing outside
- * Bun and while the request's timeout is already lifted, so only the first
- * caller restores it; a stream sent after that restore lifts it again.
+ * Bun ignores it once the response has completed. The timeout is restored
+ * when every stream that lifted it for the request has ended: the late
+ * `close` of a replaced SSE stream must not restore it under the stream sent
+ * instead. Returns nothing outside Bun.
  */
 export function suspendBunIdleTimeout(
 	ctx: Context,
 	request: Request = ctx.req.raw
 ) {
 	const server = getBunServer(ctx)
-	if (!server || SUSPENDED_REQUESTS.has(request)) return
-	SUSPENDED_REQUESTS.add(request)
-	server.timeout(request, 0)
-	const idleTimeout = IDLE_TIMEOUTS.get(server)
+	if (!server) return
+	const count = suspensionCounts.get(request) ?? 0
+	suspensionCounts.set(request, count + 1)
+	if (count === 0) server.timeout(request, 0)
+	const idleTimeout = idleTimeouts.get(server)
 	if (idleTimeout === undefined) return
 	let restored = false
 	return () => {
 		if (restored) return
 		restored = true
-		SUSPENDED_REQUESTS.delete(request)
-		server.timeout(request, idleTimeout)
+		const remaining = (suspensionCounts.get(request) ?? 1) - 1
+		suspensionCounts.set(request, remaining)
+		if (remaining === 0) server.timeout(request, idleTimeout)
 	}
 }
