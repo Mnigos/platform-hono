@@ -7,6 +7,7 @@ import { HonoAdapter } from '../hono-adapter'
 import type { NestCorsOptions } from './cors'
 
 const ORIGIN = 'https://allowed.test'
+const TENANT_ORIGIN = /\.tenant\.test$/
 
 beforeEach(() => {
 	vi.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined)
@@ -217,6 +218,34 @@ describe('CORS Vary', () => {
 		})
 
 		expect(response.headers.has('vary')).toBe(false)
+	})
+})
+
+describe('a static origin array', () => {
+	const requestWithOrigin = (adapter: HonoAdapter, origin: string) =>
+		adapter.hono.request('/plain', { headers: { origin } })
+
+	test('allows origins added after enableCors() and denies removed ones', async () => {
+		const origins: (string | RegExp)[] = [ORIGIN]
+		const adapter = new HonoAdapter()
+		adapter.enableCors({ origin: origins })
+		adapter.initHttpServer({})
+		adapter.get('/plain', (_req, ctx) => {
+			adapter.reply(ctx, { ok: true })
+		})
+		const getAllowed = async (origin: string) =>
+			(await requestWithOrigin(adapter, origin)).headers.get(
+				'access-control-allow-origin'
+			)
+
+		expect(await getAllowed('https://added.test')).toBeNull()
+		origins.push('https://added.test', TENANT_ORIGIN)
+		expect(await getAllowed('https://added.test')).toBe('https://added.test')
+		expect(await getAllowed('https://a.tenant.test')).toBe(
+			'https://a.tenant.test'
+		)
+		origins.shift()
+		expect(await getAllowed(ORIGIN)).toBeNull()
 	})
 })
 

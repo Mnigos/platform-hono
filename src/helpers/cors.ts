@@ -26,7 +26,8 @@ export function normalizeCorsList(value?: string | string[]) {
 				.filter(Boolean)
 }
 
-function isAllowedOrigin(
+/** Whether a static `origin` option allows the request's origin. */
+export function isAllowedOrigin(
 	requestOrigin: string,
 	allowedOrigin: boolean | string | RegExp | (string | RegExp)[]
 ): boolean {
