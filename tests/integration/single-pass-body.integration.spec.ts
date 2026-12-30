@@ -215,6 +215,8 @@ function postChunked(
 
 const isBun = 'Bun' in globalThis
 const BOUNDARY = 'single-pass'
+const PAYLOAD_TOO_LARGE = /^HTTP\/1\.1 413 /
+const STATUS_LINES = /HTTP\/1\.1 \d+/g
 const multipart = `--${BOUNDARY}\r\nContent-Disposition: form-data; name="a"\r\n\r\none\r\n--${BOUNDARY}\r\nContent-Disposition: form-data; name="f"; filename="f.txt"\r\nContent-Type: text/plain\r\n\r\nfile\r\n--${BOUNDARY}--\r\n`
 
 describe('single-pass request bodies', () => {
@@ -610,4 +612,139 @@ describe('single-pass request bodies', () => {
 			await app.close()
 		}
 	})
+
+	/**
+	 * Writes `writes` to one connection, 20 ms apart, and resolves with
+	 * everything the server sent once it closed the connection.
+	 */
+	function sendPipelined(url: string, writes: string[]) {
+		const { hostname, port } = new URL(url)
+		return new Promise<string>((resolve, reject) => {
+			let received = ''
+			const socket = connect(Number(port), hostname)
+			socket.setEncoding('latin1')
+			socket.setTimeout(3000, () => {
+				socket.destroy()
+				reject(new Error(`The connection stayed open after: ${received}`))
+			})
+			socket.on('data', chunk => {
+				received += chunk
+			})
+			socket.on('error', reject)
+			socket.on('close', () => resolve(received))
+			const write = (index: number) => {
+				const data = writes[index]
+				if (data === undefined || socket.destroyed) return
+				socket.write(data, () => setTimeout(write, 20, index + 1))
+			}
+			write(0)
+		})
+	}
+
+	const oversized = '12345678901234'
+	const echoHead =
+		'POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\n'
+	const pipelinedCases = [
+		['a declared body', [`${echoHead}Content-Length: 14\r\n\r\n`, oversized]],
+		[
+			'a chunked body',
+			[
+				`${echoHead}Transfer-Encoding: chunked\r\n\r\n`,
+				`e\r\n${oversized}\r\n0\r\n\r\n`,
+			],
+		],
+	] as const
+
+	// `Bun.serve` owns its connections and answers pipelined requests itself.
+	describe.skipIf(isBun).each(pipelinedCases)(
+		'requests pipelined behind %s over the limit',
+		(_case, rejected) => {
+			const side = 'POST /side HTTP/1.1\r\nHost: localhost\r\n'
+
+			test.each([
+				['in one write', [[...rejected, side, '\r\n'].join('')]],
+				['with the body', [rejected[0], [rejected[1], side, '\r\n'].join('')]],
+				['after the body', [...rejected, `${side}\r\n`]],
+				[
+					'with a body of their own',
+					[[...rejected, side, 'Content-Length: 2\r\n\r\nok'].join('')],
+				],
+				[
+					'as several requests',
+					[[...rejected, side, '\r\n', side, '\r\n'].join('')],
+				],
+			])('never run when they arrive %s', async (_how, writes) => {
+				const sideHandler = vi.fn((_req: unknown, ctx: Context) =>
+					ctx.text('side')
+				)
+				const app = await startLazyApp({ bodyLimit: 4 }, {}, nestApp => {
+					const adapter = nestApp.getHttpAdapter() as unknown as HonoAdapter
+					adapter.post('/side', sideHandler)
+				})
+				try {
+					const received = await sendPipelined(app.baseUrl, writes)
+
+					expect(received).toMatch(PAYLOAD_TOO_LARGE)
+					expect(received.toLowerCase()).toContain('\r\nconnection: close\r\n')
+					expect(received.match(STATUS_LINES)).toHaveLength(1)
+					expect(sideHandler).not.toHaveBeenCalled()
+				} finally {
+					await app.close()
+				}
+			})
+		}
+	)
+
+	test.skipIf(isBun)(
+		'drops a request pipelined behind a 413 whose Connection: close middleware replaced',
+		async () => {
+			const sideHandler = vi.fn((_req: unknown, ctx: Context) =>
+				ctx.text('side')
+			)
+			const app = await startLazyApp({ bodyLimit: 4 }, {}, nestApp => {
+				const adapter = nestApp.getHttpAdapter() as unknown as HonoAdapter
+				adapter.setErrorHandler((_error, _req, ctx) => {
+					adapter.setHeader(ctx, 'connection', 'keep-alive')
+					adapter.reply(ctx, 'too large', 413)
+				})
+				adapter.post('/side', sideHandler)
+			})
+			try {
+				const received = await sendPipelined(app.baseUrl, [
+					`${echoHead}Content-Length: 14\r\n\r\n${oversized}POST /side HTTP/1.1\r\nHost: localhost\r\n\r\n`,
+				])
+
+				expect(received).toMatch(PAYLOAD_TOO_LARGE)
+				expect(sideHandler).not.toHaveBeenCalled()
+			} finally {
+				await app.close()
+			}
+		}
+	)
+
+	test.skipIf(isBun)(
+		'answers requests pipelined behind a chunked body within the limit in order',
+		async () => {
+			const app = await startLazyApp({}, {}, nestApp => {
+				const adapter = nestApp.getHttpAdapter() as unknown as HonoAdapter
+				adapter.post('/side', (_req, ctx) => ctx.text('side'))
+			})
+			try {
+				const received = await sendPipelined(app.baseUrl, [
+					`${echoHead}Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\nPOST /side HTTP/1.1\r\nHost: localhost\r\n\r\nPOST /side HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`,
+				])
+
+				expect(received.match(STATUS_LINES)).toEqual([
+					'HTTP/1.1 201',
+					'HTTP/1.1 200',
+					'HTTP/1.1 200',
+				])
+				expect(received.indexOf('"replayed":"ok"')).toBeLessThan(
+					received.indexOf('side')
+				)
+			} finally {
+				await app.close()
+			}
+		}
+	)
 })

@@ -38,8 +38,9 @@ export interface RequestState extends ContextTracking {
 	attachedRaw?: Request
 	/**
 	 * The bytes of a body the body limits read to count it, which the parser
-	 * reads instead of reading the body again. Dropped when middleware
-	 * replaces `ctx.req.raw`.
+	 * reads instead of reading the body again, or of a body the parser read
+	 * itself. Limits that apply to it later are checked against them. Dropped
+	 * when middleware replaces `ctx.req.raw`.
 	 */
 	bufferedBody?: Uint8Array<ArrayBuffer>
 	contentType?: string | null

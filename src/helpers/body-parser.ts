@@ -152,9 +152,10 @@ async function parseSupportedRequestBody(
  * The request body bytes, read once. A body the body limits already read to
  * count it is taken from `state.bufferedBody`, with `ctx.req.raw` left as the
  * unread copy they installed (created again if something read it or locked
- * its body since);
- * other bodies are read here and `ctx.req.raw` becomes an unread copy, made
- * when something reads it.
+ * its body since); other bodies are read here and `ctx.req.raw` becomes an
+ * unread copy, made when something reads it. Their bytes are kept as well, so
+ * the limits of a `Content-Type` middleware rewrites later are checked against
+ * them, also when that middleware read the copy.
  */
 async function readBodyBytes(ctx: Context, isFormBody: boolean) {
 	const state = getExistingState(ctx)
@@ -176,6 +177,7 @@ async function readBodyBytes(ctx: Context, isFormBody: boolean) {
 			throw error
 		})
 	)
+	if (state) state.bufferedBody = bodyBytes
 	replaceRawRequest(ctx, () => createUnreadRequest(rawRequest, bodyBytes))
 	return bodyBytes
 }

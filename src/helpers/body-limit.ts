@@ -20,6 +20,7 @@ import {
 	replaceRawRequest,
 } from '../request/request-state-core'
 import { ownsIncoming, ownsUnreadIncoming } from '../server/node-internals'
+import { trackBodyRead } from '../server/pipelined-requests'
 import {
 	type CollectedBody,
 	cancelBody,
@@ -179,7 +180,16 @@ function enforceRawBodyLimit(
 			return
 	}
 
-	return readBodyWithinLimit(ctx, maxBytes, errorMessage, multipartScanner)
+	const incoming = (ctx.env as NodeRequestEnvironment | undefined)?.incoming
+	const ownsConnection = ownsConnectionBody(ctx, incoming)
+	const read = readBodyWithinLimit(
+		ctx,
+		maxBytes,
+		errorMessage,
+		multipartScanner
+	)
+	if (ownsConnection) trackBodyRead(incoming, read)
+	return read
 }
 
 /**
