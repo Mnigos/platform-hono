@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events'
 import { ForbiddenException, Logger } from '@nestjs/common'
 import { type Context, Hono } from 'hono'
 import { HonoAdapter } from '../hono-adapter'
+import { restoreVary } from './adapter-headers'
 import { mergeVary } from './vary'
 
 interface HookResponse {
@@ -280,6 +281,52 @@ describe('adapter header buffer', () => {
 
 		expect(response.status).toBe(202)
 		await expect(response.text()).resolves.toBe('')
+	})
+
+	test.each([
+		[
+			'reply()',
+			(adapter: HonoAdapter, ctx: Context) => adapter.reply(ctx, 'first'),
+		],
+		[
+			'a streamed reply()',
+			(adapter: HonoAdapter, ctx: Context) =>
+				adapter.reply(ctx, new ReadableStream()),
+		],
+		[
+			'redirect()',
+			(adapter: HonoAdapter, ctx: Context) => adapter.redirect(ctx, 302, '/a'),
+		],
+	])('forgets a finalized %s on ctx.res = undefined', async (_case, send) => {
+		const adapter = createSecuredAdapter()
+		adapter.get('/cleared', async (_req, ctx) => {
+			await send(adapter, ctx)
+			ctx.res = undefined
+			await adapter.reply(ctx, undefined, 202)
+		})
+		adapter.get('/header', async (_req, ctx) => {
+			await send(adapter, ctx)
+			ctx.res = undefined
+			adapter.setHeader(ctx, 'x-after', 'yes')
+			await adapter.reply(ctx, undefined, 202)
+		})
+		adapter.get('/replaced', async (_req, ctx) => {
+			await send(adapter, ctx)
+			ctx.res = undefined
+			ctx.res = new Response('second', { status: 203 })
+			await adapter.reply(ctx, undefined)
+		})
+
+		const cleared = await adapter.hono.request('/cleared')
+		const header = await adapter.hono.request('/header')
+		const replaced = await adapter.hono.request('/replaced')
+
+		expect(cleared.status).toBe(202)
+		await expect(cleared.text()).resolves.toBe('')
+		expect(header.status).toBe(202)
+		expect(header.headers.get('x-after')).toBe('yes')
+		expect(replaced.status).toBe(203)
+		await expect(replaced.text()).resolves.toBe('second')
 	})
 
 	test('never changes a shared Response returned with request headers', async () => {
@@ -682,6 +729,67 @@ describe('bodies of responses replaced through ctx.res', () => {
 		expect(cancel).toHaveBeenCalledOnce()
 		expect(listeners).toEqual([1, 0])
 		await expect(response.text()).resolves.toBe('replaced')
+	})
+
+	test.each([
+		['an empty reply', () => undefined],
+		[
+			'an empty reply after setHeader()',
+			(adapter: HonoAdapter, ctx: Context) =>
+				adapter.setHeader(ctx, 'x-after', 'yes'),
+		],
+	])('are cancelled by %s after ctx.res = undefined', async (_case, prepare) => {
+		const cancel = vi.fn()
+		const adapter = new HonoAdapter()
+		adapter.get('/stream', async (_req, ctx) => {
+			await adapter.reply(ctx, new ReadableStream({ cancel }))
+			ctx.res = undefined
+			prepare(adapter, ctx)
+			await adapter.reply(ctx, undefined, 202)
+		})
+
+		const response = await adapter.hono.request('/stream')
+
+		expect(response.status).toBe(202)
+		expect(cancel).toHaveBeenCalledOnce()
+	})
+
+	test('are cancelled when Vary is restored on the empty response after a reset', async () => {
+		const { cancel, listeners } = await requestStream(ctx => {
+			ctx.res = undefined
+			restoreVary(ctx, 'Origin')
+		})
+
+		expect(cancel).toHaveBeenCalledOnce()
+		expect(listeners).toEqual([1, 0])
+	})
+
+	test('stay readable through a finalized reply whose Vary was restored', async () => {
+		const cancel = vi.fn()
+		const adapter = new HonoAdapter()
+		let restored: Response | undefined
+		adapter.get('/stream', async (_req, ctx) => {
+			await adapter.reply(
+				ctx,
+				new ReadableStream({
+					cancel,
+					start(controller) {
+						controller.enqueue('streamed')
+						controller.close()
+					},
+				})
+			)
+			restoreVary(ctx, 'Origin')
+			restored = ctx.res
+			await adapter.reply(ctx, undefined)
+		})
+
+		const response = await adapter.hono.request('/stream')
+
+		expect(response).toBe(restored)
+		expect(response.headers.get('vary')).toBe('Origin')
+		await expect(response.text()).resolves.toBe('streamed')
+		expect(cancel).not.toHaveBeenCalled()
 	})
 
 	test.each([

@@ -4,6 +4,8 @@ import type { Context } from 'hono'
 import { applyAdapterHeaders } from '../response/adapter-headers'
 import {
 	drainAdapterHeaders,
+	FINALIZED_RESPONSE,
+	FinalizedResponse,
 	getBufferedHeader,
 	getContextTracking,
 	isTrackedContext,
@@ -21,22 +23,6 @@ import {
 import { cancelSupersededBody } from '../response/superseded-body'
 import { withLightweightResponse } from '../server/node-response'
 
-/**
- * The response stored on a context and the response it was built from.
- * Per-request records are built by constructors, not object literals, so V8
- * cannot pretenure them (see `RequestStateRecord`).
- */
-class FinalizedResponse {
-	response: Response
-	source: Response
-
-	constructor(response: Response, source: Response) {
-		this.response = response
-		this.source = source
-	}
-}
-
-const FINALIZED_RESPONSE = Symbol('platformHonoFinalizedResponse')
 const FINALIZE_LISTENERS = Symbol('platformHonoFinalizeListeners')
 
 interface FinalizableContext extends Context {
@@ -214,6 +200,8 @@ const contextsWithHeaders = new WeakSet<Context>()
  * headers (`Response.redirect()`). A copy with the header replaces it. Once
  * its body is being sent it cannot be copied, and its headers are already on
  * their way, so a late write (a timer, a callback nothing awaited) is ignored.
+ * After `ctx.res = undefined` the context holds no response, only the headers
+ * of the next one, which are written in place.
  */
 export function writeResponseHeader(
 	ctx: Context,
@@ -223,16 +211,15 @@ export function writeResponseHeader(
 ) {
 	contextsWithHeaders.add(ctx)
 	const response = ctx.res
-	if (ctx.finalized && (response.bodyUsed || response.body?.locked)) return
-	const headers = ctx.finalized
+	const holdsResponse =
+		ctx.finalized && !getContextTracking(ctx)?.responseCleared
+	if (holdsResponse && (response.bodyUsed || response.body?.locked)) return
+	const headers = holdsResponse
 		? new Headers(response.headers)
 		: response.headers
 	if (append) headers.append(name, value)
 	else headers.set(name, value)
-	if (!ctx.finalized) return
-	const copy = replaceResponseHeaders(ctx, response, headers)
-	const finalized = (ctx as FinalizableContext)[FINALIZED_RESPONSE]
-	if (finalized?.response === response) finalized.response = copy
+	if (holdsResponse) replaceResponseHeaders(ctx, response, headers)
 }
 
 function usesJsonBody(contentType: string | null) {

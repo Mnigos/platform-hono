@@ -60,7 +60,9 @@ details in public discussions.
   (`Response.redirect()` and `fetch()` responses included), mounted Hono apps
   and Hono handlers, static files, error and not-found replies, and the
   `return503OnClosing` `503`. Headers the response sets itself win, `Vary`
-  tokens are merged, and cookies are added to the response's own.
+  tokens are merged, and cookies are added to the response's own. An explicit
+  `ctx.res = undefined` clears the headers buffered before it, so the next
+  response does not get them, matching Hono's response reset.
 - Static assets: every file is checked before it is opened. A path,
   directory index file, or precompressed sidecar (`.br`, `.zst`, `.gz`) that
   resolves outside the asset root, also through a symlink, is not served.
