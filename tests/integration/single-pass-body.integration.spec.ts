@@ -1,5 +1,10 @@
 import 'reflect-metadata'
-import { type IncomingHttpHeaders, request, type Server } from 'node:http'
+import {
+	Agent,
+	type IncomingHttpHeaders,
+	request,
+	type Server,
+} from 'node:http'
 import { connect } from 'node:net'
 import type { NestApplicationOptions } from '@nestjs/common'
 import {
@@ -479,13 +484,12 @@ describe('single-pass request bodies', () => {
 		}
 	})
 
-	test('closes the connection after the 413 when the client sends past the drain limit', async () => {
+	test('closes the connection after the 413 when the client never ends the body', async () => {
 		const app = await startLazyApp({ bodyLimit: 1024 })
 		try {
 			const response = await postUntilAnswered(
 				`${app.baseUrl}/echo`,
 				'x'.repeat(64 * 1024),
-				// 4 MiB, well past the 1 MiB drained after a rejection.
 				64,
 				{ 'content-type': 'text/plain', 'transfer-encoding': 'chunked' }
 			)
@@ -516,6 +520,82 @@ describe('single-pass request bodies', () => {
 				await response.closed
 			}
 		} finally {
+			await app.close()
+		}
+	})
+
+	test.each([
+		1.5, 2.5, 10,
+	])('answers a fetch() upload declaring %d MiB over the default limit with 413', async size => {
+		// Bun's graceful stop can wait on for a connection whose upload was
+		// refused unread.
+		const app = await startLazyApp({}, { forceCloseConnections: true })
+		try {
+			const body = new Uint8Array(size * 1024 * 1024)
+			// Several times: the lost response depended on timing.
+			for (let attempt = 0; attempt < 5; attempt += 1) {
+				const response = await fetch(`${app.baseUrl}/echo`, {
+					body,
+					headers: { 'content-type': 'application/octet-stream' },
+					method: 'POST',
+				})
+				expect(response.status).toBe(413)
+				await expect(response.json()).resolves.toMatchObject({
+					statusCode: 413,
+				})
+			}
+		} finally {
+			await app.close()
+		}
+	})
+
+	test('keeps the connection of a GET whose middleware replacement is over the limit', async () => {
+		const app = await startLazyApp({ bodyLimit: 16 }, {}, nestApp => {
+			nestApp.use(
+				'/replaced',
+				(_req: unknown, ctx: Context, next: () => void) => {
+					ctx.req.raw = new Request(ctx.req.raw.url, {
+						body: 'x'.repeat(100),
+						headers: { 'content-type': 'text/plain' },
+						method: 'POST',
+					})
+					next()
+				}
+			)
+			const { hono } = nestApp.getHttpAdapter() as unknown as HonoAdapter
+			hono.get('/port', ctx => ctx.text('ok'))
+		})
+		const agent = new Agent({ keepAlive: true, maxSockets: 1 })
+		const send = (path: string) =>
+			new Promise<{
+				connection?: string
+				port?: number
+				status?: number
+			}>((resolve, reject) => {
+				const req = request(`${app.baseUrl}${path}`, { agent }, response => {
+					const { port } = req.socket?.address() as { port?: number }
+					response.resume()
+					response.on('end', () =>
+						resolve({
+							connection: response.headers.connection,
+							port,
+							status: response.statusCode,
+						})
+					)
+				})
+				req.on('error', reject)
+				req.end()
+			})
+		try {
+			const rejected = await send('/replaced')
+			const next = await send('/port')
+
+			expect(rejected.status).toBe(413)
+			expect(rejected.connection).not.toBe('close')
+			expect(next.status).toBe(200)
+			expect(next.port).toBe(rejected.port)
+		} finally {
+			agent.destroy()
 			await app.close()
 		}
 	})

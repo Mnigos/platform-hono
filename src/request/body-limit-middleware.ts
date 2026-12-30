@@ -201,7 +201,10 @@ export class BodyLayer {
 		)
 			throw new BadRequestException('Duplicate Content-Type header')
 		if (isRewritten && (match.limit !== undefined || multipartLimits)) {
-			if (mayHaveRequestBody(state) && !ctx.req.raw.bodyUsed)
+			if (
+				state.bufferedBody ||
+				(mayHaveRequestBody(state) && !ctx.req.raw.bodyUsed)
+			)
 				return this.limitAndParse(ctx, state, match, contentType)
 			if (match.limit !== undefined) {
 				const rejection = enforceConsumedBodyLimit(

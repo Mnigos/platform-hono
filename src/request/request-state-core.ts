@@ -194,13 +194,16 @@ const LAZY_RAW_ACCESSOR = {
 
 /**
  * Creates the adapter's own unread copy of a read body. It is attached
- * without adopting it as a replacement: it has the request's metadata, and
- * the body it was read from already passed the body limits.
+ * without adopting it as a replacement: it has the request's metadata, so
+ * `req.headers` read (and maybe edited) before stays, and the body it was
+ * read from already passed the body limits.
  */
 function materializeRawRequest(state: RequestState) {
 	const { ctx, pendingRawRequest } = state
+	const source = getCurrentRequest(state)
 	state.pendingRawRequest = undefined
 	const rawRequest = pendingRawRequest ? pendingRawRequest() : state.rawRequest
+	if (state.headersSource === source) state.headersSource = rawRequest
 	defineValue(ctx.req, 'raw', rawRequest)
 	attachRawRequest(state, rawRequest)
 	state.limitCheckedRaw = rawRequest
