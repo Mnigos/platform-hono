@@ -262,6 +262,19 @@ describe('duplicate Content-Type', () => {
 			['Content-Type: application/json; profile="a\\"b,c"'],
 			201,
 		],
+		[
+			'an unterminated quote',
+			['Content-Type: application/json; profile="open'],
+			201,
+		],
+		[
+			'an unterminated quote before a second Content-Type',
+			[
+				'Content-Type: text/plain; profile="unterminated',
+				'Content-Type: application/json',
+			],
+			400,
+		],
 		['one Content-Type', ['Content-Type: application/json'], 201],
 	] as const)('answers %s with %i', async (_label, headers, status) => {
 		const app = await startApp()

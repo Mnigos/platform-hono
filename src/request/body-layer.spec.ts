@@ -365,6 +365,23 @@ describe('body layer', () => {
 		['a comma-joined Content-Type', 'application/json, text/plain', 400],
 		['a quoted comma', 'application/json; profile="a,b"', 200],
 		['an escaped quote', 'application/json; profile="a\\"b,c"', 200],
+		['a quoted comma in text', 'text/plain; profile="a,b"', 200],
+		['an unterminated quote', 'text/plain; profile="unterminated', 200],
+		[
+			'a closed quoted comma before an unterminated quote',
+			'text/plain; a="b,c"; profile="unterminated',
+			200,
+		],
+		[
+			'a type joined to an unterminated quote',
+			'text/plain; profile="unterminated, application/json',
+			400,
+		],
+		[
+			'a type joined to an unterminated quote ending in a backslash',
+			'text/plain; profile="unterminated\\, application/json',
+			400,
+		],
 	])('answers %s (%s) with %i', async (_label, contentType, status) => {
 		const adapter = createEchoAdapter()
 		adapter.initHttpServer({})

@@ -169,17 +169,26 @@ export function hasDuplicateContentType(
 
 /**
  * Whether a header value has a comma outside a quoted string, where `\`
- * escapes the next character.
+ * escapes the next character. A quote that never closes quotes nothing, so a
+ * comma after it counts, escaped or not: it can be where Fetch joined the
+ * next header to an unterminated one.
  */
 function hasUnquotedComma(value: string) {
 	if (!value.includes(',')) return false
 	let escaped = false
 	let quoted = false
+	let hasCommaInQuote = false
 	for (const char of value) {
-		if (escaped) escaped = false
+		if (char === ',') {
+			if (!quoted) return true
+			hasCommaInQuote = true
+			escaped = false
+		} else if (escaped) escaped = false
 		else if (quoted && char === '\\') escaped = true
-		else if (char === '"') quoted = !quoted
-		else if (char === ',' && !quoted) return true
+		else if (char === '"') {
+			quoted = !quoted
+			hasCommaInQuote = false
+		}
 	}
-	return false
+	return quoted && hasCommaInQuote
 }
