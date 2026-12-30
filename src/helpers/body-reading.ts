@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Socket } from 'node:net'
 import { PayloadTooLargeException } from '@nestjs/common'
+import { markClosingSocket } from '../server/pipelined-requests'
 import type { MultipartLimitScanner } from './multipart-limits'
 
 export interface NodeRequestEnvironment {
@@ -33,12 +34,14 @@ const noop = () => undefined
 
 /**
  * Says `Connection: close` on an HTTP/1.x response whose connection ends
- * with it, so the client never sends another request on it. HTTP/2 forbids
+ * with it, so the client never sends another request on it, and has those it
+ * already pipelined dropped (see `guardPipelinedRequests`). HTTP/2 forbids
  * the header, and only the stream ends there.
  */
 function closeConnection(incoming: IncomingMessage, outgoing: ServerResponse) {
-	if (incoming.httpVersionMajor < 2 && !outgoing.headersSent)
-		outgoing.setHeader('connection', 'close')
+	if (!(incoming.httpVersionMajor < 2) || outgoing.headersSent) return
+	outgoing.setHeader('connection', 'close')
+	markClosingSocket(incoming, outgoing)
 }
 
 /** The size in bytes; a stream with an encoding set emits strings. */

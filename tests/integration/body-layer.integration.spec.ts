@@ -12,6 +12,19 @@ function postJson(baseUrl: string, path: string, body: string) {
 
 const largeJson = JSON.stringify({ text: 'x'.repeat(200) })
 
+/** `body` in two chunks, the second one later, so no client knows its length. */
+function streamInTwo(body: string) {
+	const chunks = [body.slice(0, 1), body.slice(1)]
+	return new ReadableStream<Uint8Array>({
+		async pull(controller) {
+			const chunk = chunks.shift()
+			if (chunk === undefined) return controller.close()
+			await new Promise(resolve => setTimeout(resolve, 5))
+			controller.enqueue(new TextEncoder().encode(chunk))
+		},
+	})
+}
+
 describe('body layer over HTTP', () => {
 	test('applies a useBodyParser() limit registered before NestFactory.create()', async () => {
 		const adapter = new HonoAdapter()
@@ -174,6 +187,61 @@ describe('body layer over HTTP', () => {
 				method: 'POST',
 			})
 			expect(response.status).toBe(status)
+		} finally {
+			await app.close()
+		}
+	})
+
+	test.each([
+		'framed',
+		'chunked',
+	])('enforces the limits of a Content-Type rewritten after middleware read a parsed %s body', async framing => {
+		const multipart =
+			'--b\r\nContent-Disposition: form-data; name="f"; filename="a.txt"\r\n\r\nx\r\n--b--\r\n'
+		const adapter = new HonoAdapter({ multipartLimits: { files: 0 } })
+		adapter.useBodyParser('json', false, { limit: 100 })
+		adapter.useBodyParser('text', false, { limit: 4 })
+		adapter.useBodyParser('application/vnd.test+json', false, { limit: 200 })
+		adapter.useBodyParser('urlencoded', false, { limit: 200 })
+		const framings: string[] = []
+		adapter.hono.use('/echo', async (ctx, next) => {
+			await ctx.req.raw.text()
+			framings.push(
+				ctx.req.raw.headers.has('transfer-encoding') ? 'chunked' : 'framed'
+			)
+			const rewritten = ctx.req.raw.headers.get('x-rewrite')
+			if (rewritten) ctx.req.raw.headers.set('content-type', rewritten)
+			await next()
+		})
+		const app = await startApp(adapter)
+		const post = async (body: string, contentType: string, rewrite: string) => {
+			const response = await fetch(`${app.baseUrl}/echo`, {
+				body: framing === 'framed' ? body : streamInTwo(body),
+				duplex: 'half',
+				headers: { 'content-type': contentType, 'x-rewrite': rewrite },
+				method: 'POST',
+			} as RequestInit)
+			return { body: await response.text(), status: response.status }
+		}
+		try {
+			const large = await post(
+				'{"a":12345678}',
+				'application/json',
+				'text/plain'
+			)
+			const small = await post('{}', 'application/json', 'text/plain')
+			const files = await post(
+				multipart,
+				'application/x-www-form-urlencoded',
+				'multipart/form-data; boundary=b'
+			)
+
+			expect(framings).toEqual([framing, framing, framing])
+			expect(large.status).toBe(413)
+			expect(large.body).toContain('Size: 14 bytes')
+			expect(small.status).toBe(201)
+			expect(files.status).toBe(400)
+			expect(files.body).toContain('Too many files')
 		} finally {
 			await app.close()
 		}

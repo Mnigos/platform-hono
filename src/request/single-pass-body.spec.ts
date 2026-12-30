@@ -1,6 +1,10 @@
 import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
-import { HttpException, Logger } from '@nestjs/common'
+import {
+	HttpException,
+	Logger,
+	type NestApplicationOptions,
+} from '@nestjs/common'
 import type { Context } from 'hono'
 import { createNodeServerRequest } from '../../tests/fixtures/node-server-request'
 import {
@@ -9,6 +13,7 @@ import {
 } from '../helpers/body-reading'
 import { getNestHonoRequest } from '../helpers/request'
 import { HonoAdapter } from '../hono-adapter'
+import type { HonoAdapterOptions } from '../options'
 import { getNestRequest } from './nest-request'
 import { guardRequestMetadata } from './request-metadata'
 import { REQUEST_STATE, type RequestState } from './request-state-core'
@@ -211,6 +216,37 @@ describe('single-pass request bodies', () => {
 		})
 	})
 
+	test.each<[string, HonoAdapterOptions, NestApplicationOptions, boolean]>([
+		['a parser reads', {}, {}, true],
+		['skipBodyParserFor skips', { skipBodyParserFor: ['/echo'] }, {}, false],
+		['bodyParser: false skips', {}, { bodyParser: false }, false],
+	])('keeps the bytes of a framed body only when %s it', async (_case, adapterOptions, nestOptions, isKept) => {
+		const adapter = new HonoAdapter(adapterOptions)
+		adapter.initHttpServer(nestOptions)
+		const kept: (string | undefined)[] = []
+		const record = (ctx: Context) => {
+			const { bufferedBody } = getState(ctx)
+			kept.push(bufferedBody && decoder.decode(bufferedBody))
+		}
+		adapter.hono.use('/echo', async (ctx, next) => {
+			record(ctx)
+			ctx.req.raw = new Request('http://localhost/echo', { method: 'POST' })
+			await next()
+		})
+		adapter.post('/echo', (_req, ctx) => {
+			record(ctx)
+			adapter.reply(ctx, 'ok')
+		})
+		const env = createChunkedNodeEnv(['{"a":1}'], 1, undefined, {
+			'content-length': '7',
+		})
+
+		const response = await postNodeRequest(adapter, env)
+
+		expect(response.status).toBe(200)
+		expect(kept).toEqual([isKept ? '{"a":1}' : undefined, undefined])
+	})
+
 	test('never parses the read bytes for a replacement without a body', async () => {
 		const adapter = new HonoAdapter()
 		adapter.initHttpServer({})
@@ -224,7 +260,7 @@ describe('single-pass request bodies', () => {
 		adapter.post('/echo', (req, ctx) => {
 			adapter.reply(ctx, {
 				body: getNestHonoRequest(req).body,
-				buffered: getState(ctx).bufferedBody !== undefined,
+				buffered: decoder.decode(getState(ctx).bufferedBody),
 			})
 		})
 
@@ -234,7 +270,7 @@ describe('single-pass request bodies', () => {
 
 		await expect(response.json()).resolves.toEqual({
 			body: {},
-			buffered: false,
+			buffered: '',
 		})
 	})
 

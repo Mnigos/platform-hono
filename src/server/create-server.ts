@@ -14,6 +14,7 @@ import { BunFastPath } from './bun-fast-path'
 import { BunHttpServer } from './bun-http-server'
 import { NodeFastPath, type NodeListener } from './node-fast-path'
 import { guardRequestTarget } from './node-request-target'
+import { guardPipelinedRequests } from './pipelined-requests'
 import { resolveRuntime } from './runtime'
 
 export type HonoHttpServer = HttpServer | HttpsServer | BunHttpServer
@@ -24,9 +25,10 @@ type CreateNodeServer = (
 ) => HttpServer | HttpsServer
 
 /**
- * Lets `@hono/node-server` create the server as usual, with the request
- * target guard and then the fast path (when it serves `fetch`) in front of
- * the request listener it passes, so the guard covers both.
+ * Lets `@hono/node-server` create the server as usual, with the check for
+ * pipelined requests, the request target guard and then the fast path (when
+ * it serves `fetch`) in front of the request listener it passes, so the
+ * guards cover both.
  */
 function withRequestListener<TCreate>(
 	create: TCreate,
@@ -38,8 +40,10 @@ function withRequestListener<TCreate>(
 	const createServerWithGuard: CreateNodeServer = (options, listener) =>
 		(create as unknown as CreateNodeServer)(
 			options,
-			guardRequestTarget(
-				servesFetch ? fastPath.wrapListener(listener) : listener
+			guardPipelinedRequests(
+				guardRequestTarget(
+					servesFetch ? fastPath.wrapListener(listener) : listener
+				)
 			)
 		)
 	return createServerWithGuard as TCreate
