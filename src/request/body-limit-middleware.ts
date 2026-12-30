@@ -1,6 +1,9 @@
 import { BadRequestException } from '@nestjs/common'
 import type { Context, MiddlewareHandler } from 'hono'
-import { enforceRequestBodyLimit } from '../helpers/body-limit'
+import {
+	enforceConsumedBodyLimit,
+	enforceRequestBodyLimit,
+} from '../helpers/body-limit'
 import { parseRequestBody } from '../helpers/body-parser'
 import { createShutdownResponse } from '../helpers/nest-12'
 import { getRequestSizeLimit } from '../helpers/path-matching'
@@ -175,7 +178,8 @@ export class BodyLayer {
 	 * rewritten it in place since, and checked for duplicates when a parser
 	 * runs, also for a request without a body (`HEAD`). The body layer
 	 * enforced the limits of the earlier type, so a rewritten one gets its own
-	 * parser limit and `multipartLimits` before the body is parsed.
+	 * parser limit and `multipartLimits` before the body is parsed. A body
+	 * middleware already read only gets the parser limit, by its declared length.
 	 */
 	private parseMatching(ctx: Context, state: RequestState) {
 		const { multipartLimits } = this.adapterOptions
@@ -194,13 +198,22 @@ export class BodyLayer {
 			hasDuplicateContentType(state, contentType)
 		)
 			throw new BadRequestException('Duplicate Content-Type header')
-		if (
-			isRewritten &&
-			(match.limit !== undefined || multipartLimits) &&
-			mayHaveRequestBody(state) &&
-			!ctx.req.raw.bodyUsed
-		)
-			return this.limitAndParse(ctx, state, match, contentType)
+		if (isRewritten && (match.limit !== undefined || multipartLimits)) {
+			if (mayHaveRequestBody(state) && !ctx.req.raw.bodyUsed)
+				return this.limitAndParse(ctx, state, match, contentType)
+			if (match.limit !== undefined) {
+				const rejection = enforceConsumedBodyLimit(
+					ctx,
+					this.adapterOptions,
+					getRequestSizeLimit(
+						state.pathname,
+						this.adapterOptions.requestSizeLimits
+					),
+					match.limit
+				)
+				if (rejection) return rejection
+			}
+		}
 		return this.parse(ctx, state, match, contentType)
 	}
 

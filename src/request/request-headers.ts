@@ -101,6 +101,14 @@ export function readTransportFramingHeader(
 }
 
 /**
+ * Whether a wrapper put the body on Node's `incoming.rawBody`. The headers on
+ * the connection do not describe that body, `Content-Length` included.
+ */
+export function hasIncomingRawBody(incoming: NodeIncoming | undefined) {
+	return incoming?.rawBody !== undefined
+}
+
+/**
  * Whether the server created the request and enforces HTTP/1.x framing on it
  * (`@hono/node-server` over HTTP/1.x, or `Bun.serve`), so its body cannot be
  * longer than the declared `Content-Length`. HTTP/2 requests on Node.js are
@@ -115,7 +123,7 @@ export function isTransportFramed({ incoming, rawRequest }: RequestState) {
 	if (incoming)
 		return (
 			incoming.httpVersionMajor === 1 &&
-			incoming.rawBody === undefined &&
+			!hasIncomingRawBody(incoming) &&
 			ownsIncoming(rawRequest, incoming)
 		)
 	return isBunServerRequest(rawRequest)
@@ -136,7 +144,7 @@ export function mayHaveRequestBody(state: RequestState) {
 	const currentRequest = state.ctx.req.raw
 	if (currentRequest !== rawRequest || incoming === undefined)
 		return currentRequest.body !== null
-	if (incoming.httpVersionMajor !== 1 || incoming.rawBody !== undefined)
+	if (incoming.httpVersionMajor !== 1 || hasIncomingRawBody(incoming))
 		return true
 	const { headers } = incoming
 	if (headers['transfer-encoding'] !== undefined) return true

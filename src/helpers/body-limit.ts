@@ -8,6 +8,8 @@ import {
 } from '../options'
 import {
 	type FramingHeader,
+	getNodeBindings,
+	hasIncomingRawBody,
 	readTransportFramingHeader,
 } from '../request/request-headers'
 import { hasTrustedFraming } from '../request/request-state'
@@ -41,13 +43,16 @@ export function enforceRequestBodyLimit(
 	contentType = getCurrentRequestHeader(ctx, 'content-type'),
 	parserLimit?: number
 ) {
-	const baseLimit = getBaseBodyLimit(options, requestSizeLimit)
-	const isParserLimit = parserLimit !== undefined && parserLimit < baseLimit
-	const effectiveBodyLimit = isParserLimit ? parserLimit : baseLimit
+	const { errorMessage, maxBytes } = getEffectiveLimit(
+		ctx,
+		options,
+		requestSizeLimit,
+		parserLimit
+	)
 	const multipartScanner = options.multipartLimits
 		? createMultipartLimitScanner(contentType, options.multipartLimits)
 		: undefined
-	if (effectiveBodyLimit === Number.POSITIVE_INFINITY && !multipartScanner) {
+	if (maxBytes === Number.POSITIVE_INFINITY && !multipartScanner) {
 		// No limit still rejects a length no body can have.
 		const contentLength = parseContentLength(
 			getFramingHeader(ctx, 'content-length', hasTrustedFraming(ctx))
@@ -57,14 +62,52 @@ export function enforceRequestBodyLimit(
 		return
 	}
 
-	return enforceRawBodyLimit(
-		ctx,
-		effectiveBodyLimit,
-		isParserLimit
-			? getParserLimitMessage(ctx, effectiveBodyLimit)
-			: (requestSizeLimit?.errorMessage ?? 'Payload too large'),
-		multipartScanner
+	return enforceRawBodyLimit(ctx, maxBytes, errorMessage, multipartScanner)
+}
+
+/**
+ * Enforces the limits of `enforceRequestBodyLimit()` on a body middleware
+ * already read, which cannot be counted any more: only the `Content-Length`
+ * the server framed it by still proves its size. Returns `undefined` when
+ * there is none or it is within the limit.
+ */
+export function enforceConsumedBodyLimit(
+	ctx: Context,
+	options: HonoAdapterOptions,
+	requestSizeLimit?: RequestSizeLimit,
+	parserLimit?: number
+) {
+	if (!hasTrustedFraming(ctx)) return
+	const contentLength = parseContentLength(
+		getFramingHeader(ctx, 'content-length', true)
 	)
+	const { errorMessage, maxBytes } = getEffectiveLimit(
+		ctx,
+		options,
+		requestSizeLimit,
+		parserLimit
+	)
+	if (contentLength !== undefined && contentLength > maxBytes)
+		return rejectDeclaredLength(ctx, errorMessage)
+}
+
+/** The lowest limit that applies to the body, and the message it rejects with. */
+function getEffectiveLimit(
+	ctx: Context,
+	options: HonoAdapterOptions,
+	requestSizeLimit: RequestSizeLimit | undefined,
+	parserLimit: number | undefined
+) {
+	const baseLimit = getBaseBodyLimit(options, requestSizeLimit)
+	if (parserLimit !== undefined && parserLimit < baseLimit)
+		return {
+			errorMessage: getParserLimitMessage(ctx, parserLimit),
+			maxBytes: parserLimit,
+		}
+	return {
+		errorMessage: requestSizeLimit?.errorMessage ?? 'Payload too large',
+		maxBytes: baseLimit,
+	}
 }
 
 /**
@@ -90,7 +133,12 @@ function enforceRawBodyLimit(
 	const contentLength = parseContentLength(
 		getFramingHeader(ctx, 'content-length', trustedFraming)
 	)
-	if (contentLength !== undefined) {
+	// The length on the connection says nothing about an `incoming.rawBody`,
+	// whose own bytes are counted instead.
+	if (
+		contentLength !== undefined &&
+		!hasIncomingRawBody(getNodeBindings(ctx).incoming)
+	) {
 		if (contentLength > maxBytes || contentLength > Number.MAX_SAFE_INTEGER)
 			return rejectDeclaredLength(ctx, errorMessage)
 		if (
