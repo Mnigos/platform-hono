@@ -168,12 +168,12 @@ export function getCurrentRequestHeader(ctx: Context, name: string) {
 
 /**
  * Whether the request body is framed by the server (`Content-Length` can be
- * trusted): the transport request is unchanged and came through
- * `@hono/node-server` or `Bun.serve`.
+ * trusted): the request is unchanged and `@hono/node-server` or `Bun.serve`
+ * created it.
  */
 export function hasTrustedFraming(ctx: Context) {
 	const state = getExistingState(ctx)
 	return (
-		state !== undefined && isOriginalRequest(state) && isTransportFramed(ctx)
+		state !== undefined && isOriginalRequest(state) && isTransportFramed(state)
 	)
 }

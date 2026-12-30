@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events'
 import { Server as TlsServer } from 'node:tls'
+import { isBunServerRequest } from '../helpers/bun-server'
 import { BunHttpServer, toBunTlsOptions } from './bun-http-server'
 
 interface FakeBunServer {
@@ -271,6 +272,29 @@ describe('BunHttpServer request boundary', () => {
 
 		await expect(serveOptions.fetch(request, server).text()).resolves.toBe('ok')
 		expect(handler).toHaveBeenLastCalledWith(request, server)
+	})
+
+	test.each([
+		'http:///a/b',
+		'https:///a/b',
+	])('rejects %s, which has no authority', url => {
+		const { handler, serveOptions } = getServeOptions()
+
+		expect(serveOptions.fetch(createRequest(url), {}).status).toBe(400)
+		expect(handler).not.toHaveBeenCalled()
+	})
+
+	test('records the requests Bun.serve created, not copies of them', () => {
+		const { serveOptions } = getServeOptions()
+		const request = new Request('http://localhost/a', {
+			body: 'x',
+			method: 'POST',
+		})
+
+		serveOptions.fetch(request, {})
+
+		expect(isBunServerRequest(request)).toBe(true)
+		expect(isBunServerRequest(new Request(request))).toBe(false)
 	})
 
 	test('checks a common Host without parsing the URL', () => {

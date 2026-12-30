@@ -126,4 +126,56 @@ describe('body layer over HTTP', () => {
 			await app.close()
 		}
 	})
+
+	test('counts the larger body of a request a wrapped hono.fetch built under the original headers', async () => {
+		const adapter = new HonoAdapter({ bodyLimit: 32 })
+		const { hono } = adapter
+		const honoFetch = hono.fetch
+		// As a wrapper that decompresses bodies: the headers stay the client's.
+		hono.fetch = ((request, env, executionCtx) =>
+			honoFetch(
+				new Request(request.url, {
+					body: largeJson,
+					headers: request.headers,
+					method: request.method,
+				}),
+				env,
+				executionCtx
+			)) as Hono['fetch']
+		const app = await startApp(adapter)
+		try {
+			const response = await postJson(app.baseUrl, '/echo', '{"a":1}')
+			expect(response.status).toBe(413)
+		} finally {
+			await app.close()
+		}
+	})
+
+	test.each([
+		['application/json', largeJson, 413],
+		['application/json', '{"ok":true}', 201],
+		[
+			'multipart/form-data; boundary=b',
+			'--b\r\nContent-Disposition: form-data; name="f"; filename="a.txt"\r\n\r\nx\r\n--b--\r\n',
+			400,
+		],
+	])('enforces the limits of a Content-Type rewritten in place to %s', async (contentType, body, status) => {
+		const adapter = new HonoAdapter({ multipartLimits: { files: 0 } })
+		adapter.hono.use('/echo', async (ctx, next) => {
+			ctx.req.raw.headers.set('content-type', contentType)
+			await next()
+		})
+		adapter.useBodyParser('json', false, { limit: 32 })
+		const app = await startApp(adapter)
+		try {
+			const response = await fetch(`${app.baseUrl}/echo`, {
+				body,
+				headers: { 'content-type': 'text/plain' },
+				method: 'POST',
+			})
+			expect(response.status).toBe(status)
+		} finally {
+			await app.close()
+		}
+	})
 })
