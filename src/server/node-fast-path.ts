@@ -90,9 +90,10 @@ class NodeExchange extends FastExchange {
  * `@hono/node-server`'s lightweight request, Hono's `Context`, and the
  * adapter's request state are created as on the Hono path, and the route
  * runs with `hono.fetch()`'s semantics (`FastExchange`), minus its promise
- * plumbing. Requests it does not cover, any with `Content-Length` or
- * `Transfer-Encoding` included, go to `@hono/node-server`'s listener
- * unchanged, which owns reading and draining request bodies.
+ * plumbing. Requests it does not cover, any with `Content-Length`,
+ * `Transfer-Encoding` or a wrapper's `incoming.rawBody` included, go to
+ * `@hono/node-server`'s listener unchanged, which owns reading and draining
+ * request bodies.
  */
 export class NodeFastPath {
 	private readonly fastRoutes: FastRoutes
@@ -180,8 +181,8 @@ export class NodeFastPath {
 	}
 
 	/**
-	 * Serves an HTTP/1.x request without `Content-Length` or
-	 * `Transfer-Encoding` of a method `FastRoutes` serves, with a request
+	 * Serves an HTTP/1.x request without `Content-Length`,
+	 * `Transfer-Encoding` or `incoming.rawBody` of a method `FastRoutes` serves, with a request
 	 * target and `Host` that `@hono/node-server` uses verbatim, whose matched
 	 * handlers are exactly the adapter's request layer, its body layer, and a
 	 * Nest route (or a preflight the request layer answers). Returns `false`
@@ -196,6 +197,7 @@ export class NodeFastPath {
 			url === undefined ||
 			headers['content-length'] !== undefined ||
 			headers['transfer-encoding'] !== undefined ||
+			('rawBody' in incoming && incoming.rawBody !== undefined) ||
 			!fastRoutes.servesMethod(method, headers['content-type'] !== undefined)
 		)
 			return false

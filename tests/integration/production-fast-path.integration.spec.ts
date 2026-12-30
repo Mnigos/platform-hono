@@ -317,6 +317,36 @@ describe('production fast path', () => {
 		}
 	})
 
+	test.skipIf(isBunRuntime).each([
+		['no Content-Length', []],
+		['a zero Content-Length', ['Content-Length: 0']],
+	])(
+		'limits a body a wrapper put on incoming.rawBody behind %s',
+		async (_case, headerLines) => {
+			const adapter = new HonoAdapter({ bodyLimit: 4 })
+			const app = await startApp(adapter, {}, () => {
+				adapter.post('/raw-body', async (_req, ctx) =>
+					ctx.text(await ctx.req.text())
+				)
+			})
+			let rawBody = Buffer.from('12345678901234')
+			;(adapter.getHttpServer() as Server).prependListener(
+				'request',
+				incoming => Object.assign(incoming, { rawBody })
+			)
+			try {
+				const large = await send(app.baseUrl, 'POST', '/raw-body', headerLines)
+				rawBody = Buffer.from('1234')
+				const small = await send(app.baseUrl, 'POST', '/raw-body', headerLines)
+
+				expect(large.status).toBe(413)
+				expect(small).toMatchObject({ body: '1234', status: 200 })
+			} finally {
+				await app.close()
+			}
+		}
+	)
+
 	test("builds req.headers like Object.fromEntries() of the request's Fetch headers", async () => {
 		const adapter = new HonoAdapter()
 		const requestLayerSpy = getRequestLayerSpy()
