@@ -161,9 +161,6 @@ export class BodyLayer {
 		if (pendingLimit)
 			return pendingLimit.then(() => {
 				syncRawRequest(state)
-				// The limits hold for this type, also when counting the body
-				// replaced `ctx.req.raw` and reset it.
-				state.contentType = contentType ?? null
 				state.limitCheckedRaw = ctx.req.raw
 				return this.parse(ctx, state, match, contentType)
 			})

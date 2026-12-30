@@ -106,9 +106,9 @@ const LAZY_RAW_ACCESSOR = {
 } as const satisfies PropertyDescriptor
 
 /**
- * Creates the adapter's own unread copy of a parsed body. It is attached
+ * Creates the adapter's own unread copy of a read body. It is attached
  * without adopting it as a replacement: it has the request's metadata, and
- * the body it was parsed from already passed the body limits.
+ * the body it was read from already passed the body limits.
  */
 function materializeRawRequest(state: RequestState) {
 	const { ctx, pendingRawRequest } = state
@@ -123,6 +123,8 @@ function materializeRawRequest(state: RequestState) {
 /**
  * Replaces `ctx.req.raw` with a request built on first access, so an unread
  * copy of an already consumed body is only created when something reads it.
+ * Until then the request it copies describes the metadata, with any headers
+ * middleware edited on it. A body parsed before is kept.
  * Falls back to an immediate replacement outside adapter-managed requests.
  */
 export function replaceRawRequest(
@@ -135,6 +137,10 @@ export function replaceRawRequest(
 	if (!state) {
 		ctx.req.raw = createRawRequest()
 		return
+	}
+	if (!state.pendingRawRequest) {
+		const source = ctx.req.raw
+		state.currentRaw = source === state.rawRequest ? undefined : source
 	}
 	state.pendingRawRequest = createRawRequest
 	Object.defineProperty(ctx.req, 'raw', LAZY_RAW_ACCESSOR)
@@ -170,7 +176,7 @@ export function getUrlPathname(url: string) {
 /**
  * The request Nest-facing metadata describes: the replacement installed by
  * middleware, or the server's request. The adapter's own unread copy of a
- * parsed body has the same headers, so it is not materialized for this.
+ * read body has the same headers, so it is not materialized for this.
  */
 export function getCurrentRequest(state: RequestState) {
 	if (state.pendingRawRequest) return state.currentRaw ?? state.rawRequest
