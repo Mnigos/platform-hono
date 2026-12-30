@@ -8,6 +8,22 @@ import {
 } from './vary'
 
 const CONTEXT_TRACKING = Symbol('platformHonoContextTracking')
+export const FINALIZED_RESPONSE = Symbol('platformHonoFinalizedResponse')
+
+/**
+ * The response stored on a context and the response it was built from.
+ * Per-request records are built by constructors, not object literals, so V8
+ * cannot pretenure them (see `RequestStateRecord`).
+ */
+export class FinalizedResponse {
+	response: Response
+	source: Response
+
+	constructor(response: Response, source: Response) {
+		this.response = response
+		this.source = source
+	}
+}
 
 /**
  * Records whether anything could have changed the Hono response state
@@ -55,6 +71,8 @@ export class AdapterHeader {
 
 interface TrackedContext extends Context {
 	[CONTEXT_TRACKING]?: ContextTracking
+	/** The reply stored last, until `ctx.res = undefined` clears it. */
+	[FINALIZED_RESPONSE]?: FinalizedResponse
 }
 
 let responseDescriptor: PropertyDescriptor | undefined
@@ -97,7 +115,8 @@ function storeWithDefaults(ctx: Context, buffered: readonly AdapterHeader[]) {
 /**
  * Stores a copy of the context's `response` with `headers` in its place, as
  * it is, and returns the copy. The body moves to the copy, so it is not
- * cancelled as a superseded one.
+ * cancelled as a superseded one, and a finalized reply stays finalized as the
+ * copy. A response an earlier `ctx.res = undefined` cleared is still cancelled.
  */
 export function replaceResponseHeaders(
 	ctx: Context,
@@ -105,10 +124,14 @@ export function replaceResponseHeaders(
 	headers: Headers
 ) {
 	const copy = copyResponse(response, headers)
+	const tracked = ctx as TrackedContext
+	const finalized = tracked[FINALIZED_RESPONSE]
 	ctx.res = undefined
-	const tracking = (ctx as TrackedContext)[CONTEXT_TRACKING]
-	if (tracking) tracking.superseded = undefined
+	const tracking = tracked[CONTEXT_TRACKING]
+	if (tracking?.superseded === response) tracking.superseded = undefined
 	ctx.res = copy
+	if (finalized?.response === response) finalized.response = copy
+	tracked[FINALIZED_RESPONSE] = finalized
 	return copy
 }
 
@@ -136,7 +159,8 @@ function withContextHeaders(response: Response, context: Headers) {
  * the assigned response here instead, as defaults (see
  * `mergeContextHeaders`). After `ctx.res = undefined` the next response is
  * stored as it is, as Hono does, and headers still buffered are dropped, so
- * they do not reappear on the replacement. The adapter's own resets take the
+ * they do not reappear on the replacement. The finalized reply is forgotten
+ * too, so an empty reply afterwards does not send it again. The adapter's own resets take the
  * buffer first (see `finalizeResponse`). The unread body of a replaced
  * response is cancelled, unless the new response reuses it.
  */
@@ -153,6 +177,7 @@ function setResponse(
 			tracking.superseded = get.call(ctx)
 		tracking.responseCleared = true
 		tracking.adapterHeaders = undefined
+		ctx[FINALIZED_RESPONSE] = undefined
 		return set.call(ctx, value)
 	}
 	if (tracking.responseCleared) {

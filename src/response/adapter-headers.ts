@@ -6,7 +6,7 @@ import {
 	replaceResponseHeaders,
 	takeAdapterHeaders,
 } from './context-tracking'
-import { applyBufferedDefaults } from './vary'
+import { applyBufferedDefaults, mergeVary } from './vary'
 
 /**
  * Applies headers the adapter buffered while the context stayed untouched to
@@ -42,6 +42,21 @@ export function flushAdapterHeaders(ctx: Context) {
 	if (!ctx.finalized) return
 	const buffered = takeAdapterHeaders(ctx)
 	if (buffered) applyAdapterHeaders(ctx, ctx.res, buffered)
+}
+
+/**
+ * Adds `Vary` tokens a later handler may have dropped back to the context's
+ * final response, keeping its own tokens first. The response is copied, not
+ * changed in place, since it may be shared between requests.
+ */
+export function restoreVary(ctx: Context, required: string) {
+	const response = ctx.res
+	const current = response.headers.get('vary')
+	const merged = mergeVary(current, required)
+	if (merged === current) return
+	const headers = new Headers(response.headers)
+	headers.set('vary', merged)
+	replaceResponseHeaders(ctx, response, headers)
 }
 
 /**
