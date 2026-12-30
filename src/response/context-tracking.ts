@@ -264,6 +264,11 @@ export function trackContext(ctx: Context, tracking: ContextTracking) {
 	return tracking
 }
 
+/** The tracking of a context, if the adapter tracks it. */
+export function getContextTracking(ctx: Context) {
+	return (ctx as TrackedContext)[CONTEXT_TRACKING]
+}
+
 /** Whether the adapter tracks a context (see `trackContext()`). */
 export function isTrackedContext(ctx: Context) {
 	return (ctx as TrackedContext)[CONTEXT_TRACKING] !== undefined
