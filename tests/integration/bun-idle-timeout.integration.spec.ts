@@ -9,6 +9,7 @@ import {
 	type MiddlewareConsumer,
 	Module,
 	type NestModule,
+	Post,
 	Sse,
 	StreamableFile,
 } from '@nestjs/common'
@@ -22,6 +23,10 @@ interface SseWritable {
 	writeHead(statusCode: number, headers: Record<string, string>): void
 }
 
+interface HookResponse {
+	setHeader(name: string, value: string): unknown
+}
+
 interface KeepAliveResult {
 	closedBeforeDeadline: boolean
 	response: string
@@ -31,6 +36,8 @@ const isBunRuntime = 'Bun' in globalThis
 /** Bun checks idle sockets every few seconds, so a 1 s timeout fires within 8 s. */
 const BUN_IDLE_SWEEP_MS = 8000
 const KEEP_ALIVE_DEADLINE_MS = BUN_IDLE_SWEEP_MS + 4000
+const ORIGIN = 'https://example.com'
+const SUCCESS_STATUS_LINE_REGEX = /^HTTP\/1\.1 20[01] /
 const encoder = new TextEncoder()
 
 let silenceMs = BUN_IDLE_SWEEP_MS
@@ -77,6 +84,14 @@ class SilentStreamController {
 		return createSilentWebStream()
 	}
 
+	/** Middleware copies this finished reply to add a header. */
+	@Get('late-header')
+	lateHeader() {
+		return new Response(createSilentWebStream(), {
+			headers: { 'content-type': 'text/event-stream', vary: 'Accept' },
+		})
+	}
+
 	@Get('node')
 	@Header('content-type', 'text/event-stream')
 	node() {
@@ -93,6 +108,13 @@ class SilentStreamController {
 		return new Response(createSilentWebStream(), {
 			headers: { 'content-type': 'text/event-stream' },
 		})
+	}
+
+	/** The parser read the body, so `ctx.req.raw` is a lazy copy of it. */
+	@Post('parsed')
+	@Header('content-type', 'text/event-stream')
+	parsed() {
+		return createSilentWebStream()
 	}
 
 	@Get('json')
@@ -117,9 +139,25 @@ class SilentStreamModule implements NestModule {
 
 async function startSilentApp() {
 	const adapter = new HonoAdapter({ bun: { idleTimeout: 1 } })
+	adapter.addSecurityHook((_request, response: HookResponse) => {
+		response.setHeader('x-frame-options', 'DENY')
+	})
+	adapter.hono.use('/silent/late-header', async (ctx, next) => {
+		await next()
+		adapter.setHeader(ctx, 'x-late', 'yes')
+	})
+	adapter.hono.use('/silent/replaced-sse', async (ctx, next) => {
+		await next()
+		await adapter.reply(ctx, createSilentWebStream())
+	})
+	adapter.get('/silent/replaced-sse', (_req, ctx) => {
+		const { raw } = ctx as unknown as { raw: SseWritable }
+		raw.writeHead(200, { 'content-type': 'text/event-stream' })
+	})
 	const app = await NestFactory.create(SilentStreamModule, adapter, {
 		logger: false,
 	})
+	app.enableCors({ origin: ORIGIN })
 	await app.listen(0)
 	const address = adapter.getHttpServer().address()
 	if (!address || typeof address === 'string')
@@ -131,11 +169,15 @@ async function startSilentApp() {
  * Sends one keep-alive request over a raw socket and reports whether the
  * server closed the idle connection after the response, before the deadline.
  */
-function requestOnKeepAliveSocket(port: number, path: string) {
+function requestOnKeepAliveSocket(port: number, path: string, method = 'GET') {
 	return new Promise<KeepAliveResult>(resolve => {
 		let response = ''
 		const socket = connect(port, '127.0.0.1', () => {
-			socket.write(`GET ${path} HTTP/1.1\r\nHost: localhost\r\n\r\n`)
+			const body =
+				method === 'POST'
+					? 'Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}'
+					: '\r\n'
+			socket.write(`${method} ${path} HTTP/1.1\r\nHost: localhost\r\n${body}`)
 		})
 		const deadline = setTimeout(() => {
 			socket.destroy()
@@ -177,6 +219,38 @@ describe.runIf(isBunRuntime)('Bun idle timeout for streamed responses', () => {
 		}
 	}, 20_000)
 
+	test('keeps a stream open past the idle timeout after a parsed body, copied headers, and a replaced SSE stream', async () => {
+		const { app, port } = await startSilentApp()
+		const baseUrl = `http://127.0.0.1:${port}/silent`
+		const headers = { origin: ORIGIN }
+
+		try {
+			const [parsed, lateHeader, replacedSse] = await Promise.all([
+				fetch(`${baseUrl}/parsed`, {
+					body: JSON.stringify({ name: 'bun' }),
+					headers: { ...headers, 'content-type': 'application/json' },
+					method: 'POST',
+				}),
+				fetch(`${baseUrl}/late-header`, { headers }),
+				fetch(`${baseUrl}/replaced-sse`, { headers }),
+			])
+
+			expect(lateHeader.headers.get('x-late')).toBe('yes')
+			expect(lateHeader.headers.get('vary')).toBe('Accept, Origin')
+			for (const response of [parsed, lateHeader, replacedSse]) {
+				expect(response.headers.get('x-frame-options')).toBe('DENY')
+				expect(response.headers.get('access-control-allow-origin')).toBe(ORIGIN)
+			}
+			const bodies = await Promise.all(
+				[parsed, lateHeader, replacedSse].map(response => response.text())
+			)
+			for (const body of bodies)
+				expect(body).toBe('data: first\n\ndata: late\n\n')
+		} finally {
+			await app.close()
+		}
+	}, 20_000)
+
 	test('closes idle keep-alive connections after streamed and plain replies', async () => {
 		silenceMs = 50
 		const { app, port } = await startSilentApp()
@@ -188,12 +262,16 @@ describe.runIf(isBunRuntime)('Bun idle timeout for streamed responses', () => {
 					'/silent/middleware-sse',
 					'/silent/web',
 					'/silent/response',
+					'/silent/late-header',
+					'/silent/replaced-sse',
 					'/silent/json',
-				].map(path => requestOnKeepAliveSocket(port, path))
+				]
+					.map(path => requestOnKeepAliveSocket(port, path))
+					.concat(requestOnKeepAliveSocket(port, '/silent/parsed', 'POST'))
 			)
 
 			for (const { closedBeforeDeadline, response } of results) {
-				expect(response).toContain('HTTP/1.1 200')
+				expect(response).toMatch(SUCCESS_STATUS_LINE_REGEX)
 				expect(closedBeforeDeadline).toBe(true)
 			}
 		} finally {
