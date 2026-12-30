@@ -9,6 +9,7 @@ import { requireVary, writeAdapterHeader } from '../response/context-tracking'
 import { buildEmptyResponse } from '../response/direct-response'
 import {
 	createCorsMiddleware,
+	isAllowedOrigin,
 	type NestCorsOptions,
 	normalizeCorsList,
 } from './cors'
@@ -19,39 +20,12 @@ interface StaticCorsOptions extends CorsOptions {
 	origin?: StaticOrigin
 }
 
-type OriginMatcher = (origin: string) => boolean
-
 /** Hono's default `allowMethods`, which the dynamic CORS middleware uses too. */
 const DEFAULT_METHODS = 'GET,HEAD,PUT,POST,DELETE,PATCH'
 const ORIGIN_VARY = 'Origin'
 const PREFLIGHT_VARY = 'Origin, Access-Control-Request-Headers'
 const REQUEST_HEADERS_VARY = 'Access-Control-Request-Headers'
 const LIST_SEPARATOR = /\s*,\s*/
-
-function testPattern(pattern: RegExp, origin: string) {
-	pattern.lastIndex = 0
-	return pattern.test(origin)
-}
-
-/**
- * Compiles a static `origin` other than `*` and `false` into one test: `true`
- * allows every origin, an array becomes a set of exact origins and its
- * patterns.
- */
-function createOriginMatcher(origin: Exclude<StaticOrigin, undefined>) {
-	if (origin === true) return () => true
-	if (typeof origin === 'string') return (value: string) => value === origin
-	if (origin instanceof RegExp)
-		return (value: string) => testPattern(origin, value)
-	if (!Array.isArray(origin)) return () => false
-	const exact = new Set<string>()
-	const patterns: RegExp[] = []
-	for (const item of origin)
-		if (item instanceof RegExp) patterns.push(item)
-		else if (typeof item === 'string') exact.add(item)
-	return (value: string) =>
-		exact.has(value) || patterns.some(pattern => testPattern(pattern, value))
-}
 
 function joinCorsList(value?: string | string[]) {
 	const list = normalizeCorsList(value)
@@ -85,8 +59,11 @@ export class StaticCors {
 	private readonly credentials: boolean
 	private readonly enabled: boolean
 	private readonly exposeHeaders?: string
-	/** `undefined` for a wildcard origin. */
-	private readonly matchOrigin?: OriginMatcher
+	/**
+	 * `undefined` for a wildcard origin. An array is the caller's own, not a
+	 * copy, so an origin added to it after `enableCors()` is allowed too.
+	 */
+	private readonly allowedOrigin?: Exclude<StaticOrigin, undefined>
 	private readonly maxAge?: string
 	private readonly preflightStatus: number
 
@@ -101,8 +78,7 @@ export class StaticCors {
 			: DEFAULT_METHODS
 		this.credentials = Boolean(options.credentials)
 		this.exposeHeaders = joinCorsList(options.exposedHeaders)
-		if (!(origin === undefined || origin === '*' || origin === false))
-			this.matchOrigin = createOriginMatcher(origin)
+		if (origin !== '*' && origin !== false) this.allowedOrigin = origin
 		this.maxAge = options.maxAge == null ? undefined : String(options.maxAge)
 		this.preflightStatus = options.optionsSuccessStatus ?? 204
 	}
@@ -125,7 +101,7 @@ export class StaticCors {
 				this.exposeHeaders
 			)
 		if (ctx.req.method !== 'OPTIONS') {
-			if (this.matchOrigin) requireVary(ctx, ORIGIN_VARY)
+			if (this.variesOnOrigin) requireVary(ctx, ORIGIN_VARY)
 			return false
 		}
 		if (this.maxAge !== undefined)
@@ -157,10 +133,15 @@ export class StaticCors {
 		)
 	}
 
+	private get variesOnOrigin() {
+		return this.allowedOrigin !== undefined
+	}
+
 	private getAllowOrigin(ctx: Context) {
-		if (!this.matchOrigin) return '*'
+		const { allowedOrigin } = this
+		if (allowedOrigin === undefined) return '*'
 		const origin = getCurrentRequestHeader(ctx, 'origin')
-		return origin && this.matchOrigin(origin) ? origin : undefined
+		return origin && isAllowedOrigin(origin, allowedOrigin) ? origin : undefined
 	}
 
 	/** `Access-Control-Request-Headers` as Hono's `cors()` reflects it. */
@@ -173,8 +154,8 @@ export class StaticCors {
 	}
 
 	private getPreflightVary(hasAllowHeaders: boolean) {
-		if (!hasAllowHeaders) return this.matchOrigin ? ORIGIN_VARY : undefined
-		return this.matchOrigin ? PREFLIGHT_VARY : REQUEST_HEADERS_VARY
+		if (!hasAllowHeaders) return this.variesOnOrigin ? ORIGIN_VARY : undefined
+		return this.variesOnOrigin ? PREFLIGHT_VARY : REQUEST_HEADERS_VARY
 	}
 }
 
