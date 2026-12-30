@@ -5,6 +5,7 @@ import { applyAdapterHeaders } from '../response/adapter-headers'
 import {
 	drainAdapterHeaders,
 	getBufferedHeader,
+	getContextTracking,
 	isTrackedContext,
 	replaceResponseHeaders,
 	takeAdapterHeaders,
@@ -165,10 +166,13 @@ function buildResponse(ctx: Context, body?: unknown): BuiltResponse {
 	if (body === undefined && finalized) return fromElsewhere(finalized.response)
 
 	// A finalized response without a body (a redirect, a `204`) is a reply too,
-	// such as one of a mounted Hono route behind `app.use()` middleware.
+	// such as one of a mounted Hono route behind `app.use()` middleware. After
+	// `ctx.res = undefined` the context stays finalized without a response, so
+	// the empty reply is built from the context's status.
 	if (
 		body === undefined &&
-		(ctx.finalized || (ctx.res && ctx.res.body !== null))
+		((ctx.finalized && !getContextTracking(ctx)?.responseCleared) ||
+			(ctx.res && ctx.res.body !== null))
 	)
 		return fromElsewhere(ctx.res)
 

@@ -265,6 +265,23 @@ describe('adapter header buffer', () => {
 		await expect(response.text()).resolves.toBe('replaced')
 	})
 
+	test.each([
+		['nothing was set before', undefined],
+		['a response was set before', () => new Response('replaced')],
+	])('keeps the status of an empty reply after ctx.res = undefined when %s', async (_case, createPrevious) => {
+		const adapter = createSecuredAdapter()
+		adapter.get('/cleared', async (_req, ctx) => {
+			if (createPrevious) ctx.res = createPrevious()
+			ctx.res = undefined
+			await adapter.reply(ctx, undefined, 202)
+		})
+
+		const response = await adapter.hono.request('/cleared')
+
+		expect(response.status).toBe(202)
+		await expect(response.text()).resolves.toBe('')
+	})
+
 	test('never changes a shared Response returned with request headers', async () => {
 		const shared = new Response(null, {
 			headers: { vary: 'Accept-Encoding' },
