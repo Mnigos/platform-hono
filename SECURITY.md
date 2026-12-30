@@ -29,19 +29,22 @@ details in public discussions.
 - A duplicated `Content-Type` is rejected with `400` when the request may
   carry a body, or when a body parser still runs for it (a `HEAD` request
   with a JSON type). Requests without a body are not checked.
-- Body limits run before any middleware, route, or mounted Hono app, and run
-  again for a request that middleware replaced before a Nest route or Nest
-  middleware runs. A Hono handler or mounted Hono app does not go through
-  Nest's route layer, so a `ctx.req.raw` that Hono middleware replaced in
-  front of it reaches it without a second check.
+- Two replies are sent before the body limits: a request that a security hook
+  rejects (`enableCsrfProtection()`), and the `503` of a `return503OnClosing`
+  shutdown. Neither reads or limits the body.
+- For every other request, body limits run before any middleware, route, or
+  mounted Hono app, and run again for a request that middleware replaced
+  before a Nest route or Nest middleware runs. A Hono handler or mounted Hono
+  app does not go through Nest's route layer, so a `ctx.req.raw` that Hono
+  middleware replaced in front of it reaches it without a second check.
 - When middleware registered before `NestFactory.create()` rewrites the
   `Content-Type` in place, the parser limit of the new type and
   `multipartLimits` are enforced before the body is parsed.
 - A `Content-Length` proves a body's size only on the request the server
   created. The body of any other request, such as one a wrapped `hono.fetch`
-  built around a decompressed body, is counted.
-- During a `return503OnClosing` shutdown requests are answered with `503`
-  before body limits and before any middleware or mounted Hono app.
+  built around a decompressed body, is counted. The length is the one the
+  client sent: middleware that edits `Content-Length` or `Transfer-Encoding`
+  on the request does not change how its body is limited.
 - HTTP/2 request bodies on Node.js are always counted, also for `GET` and
   `HEAD` and when `Content-Length` is declared.
 - `bun.maxRequestBodySize` is checked by Bun against the declared
@@ -54,4 +57,3 @@ for `bun.maxRequestBodySize`) do not go through Nest, so security hooks such
 as `useSecurityHeaders()` and CORS do not add their headers to them.
 
 Treat host headers, forwarded headers, redirect targets, and static asset
-options as trust-boundary inputs owned by the consuming application.

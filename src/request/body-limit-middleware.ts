@@ -11,10 +11,10 @@ import {
 	getContentType,
 	hasDuplicateContentType,
 	mayHaveRequestBody,
+	readCurrentHeader,
 } from './request-headers'
 import { getRequestState, shouldSkipBodyParser } from './request-state'
 import {
-	getCurrentRequest,
 	hasUncheckedRawRequest,
 	type RequestState,
 	syncRawRequest,
@@ -187,8 +187,7 @@ export class BodyLayer {
 			!(this.parsers?.isRegistered || multipartLimits)
 		)
 			return
-		const contentType =
-			getCurrentRequest(state).headers.get('content-type') ?? undefined
+		const contentType = readCurrentHeader(state, 'content-type')
 		const isRewritten = (contentType ?? null) !== state.contentType
 		state.contentType = contentType ?? null
 		const match = this.parsers?.match(ctx, contentType) ?? NO_PARSER

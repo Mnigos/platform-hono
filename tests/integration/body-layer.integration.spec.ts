@@ -178,4 +178,56 @@ describe('body layer over HTTP', () => {
 			await app.close()
 		}
 	})
+
+	test('enforces the parser limit of a request a wrapped hono.fetch built with another Content-Type', async () => {
+		const adapter = new HonoAdapter()
+		adapter.useBodyParser('json', false, { limit: 4 })
+		const { hono } = adapter
+		const honoFetch = hono.fetch
+		hono.fetch = ((request, env, executionCtx) =>
+			honoFetch(
+				new Request(request.url, {
+					body: '{"a":123}',
+					headers: { 'content-type': 'application/json' },
+					method: request.method,
+				}),
+				env,
+				executionCtx
+			)) as Hono['fetch']
+		const app = await startApp(adapter)
+		try {
+			const response = await fetch(`${app.baseUrl}/echo`, {
+				body: 'x',
+				headers: { 'content-type': 'text/plain' },
+				method: 'POST',
+			})
+			expect(response.status).toBe(413)
+		} finally {
+			await app.close()
+		}
+	})
+
+	test.each([
+		['{"a":123}', 413],
+		['{}', 201],
+	])('ignores a Content-Length middleware edited when limiting %s', async (body, status) => {
+		const adapter = new HonoAdapter()
+		adapter.hono.use('/echo', async (ctx, next) => {
+			ctx.req.raw.headers.set('content-type', 'application/json')
+			ctx.req.raw.headers.set('content-length', '1')
+			await next()
+		})
+		adapter.useBodyParser('json', false, { limit: 4 })
+		const app = await startApp(adapter)
+		try {
+			const response = await fetch(`${app.baseUrl}/echo`, {
+				body,
+				headers: { 'content-type': 'text/plain' },
+				method: 'POST',
+			})
+			expect(response.status).toBe(status)
+		} finally {
+			await app.close()
+		}
+	})
 })

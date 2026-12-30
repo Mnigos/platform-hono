@@ -1,7 +1,10 @@
 import type { Context } from 'hono'
-import { isBunServerRequest } from '../helpers/bun-server'
-import { ownsIncoming } from '../server/node-internals'
-import type { RequestState } from './request-state-core'
+import {
+	getBunFramingSnapshot,
+	isBunServerRequest,
+} from '../helpers/bun-server'
+import { hasFetchHeaders, ownsIncoming } from '../server/node-internals'
+import { getCurrentRequest, type RequestState } from './request-state-core'
 import type { NodeSocketLike } from './socket-bridge'
 
 type Listener = (...args: unknown[]) => void
@@ -18,6 +21,9 @@ export interface NodeRequestBindings {
 	incoming?: NodeIncoming
 	outgoing?: NodeSocketLike
 }
+
+/** The headers that frame an HTTP/1.x body. */
+export type FramingHeader = 'content-length' | 'transfer-encoding'
 
 /**
  * Returns the `@hono/node-server` bindings (`incoming`, `outgoing`) of a
@@ -47,6 +53,42 @@ export function readRequestHeader(
 	if (!incomingHeaders) return rawRequest.headers.get(name) ?? undefined
 	const value = incomingHeaders[name]
 	return Array.isArray(value) ? value.join(', ') : value
+}
+
+/**
+ * Reads a header of the current request. Node's parsed headers stand for it
+ * only while it is the request `@hono/node-server` created for this
+ * `incoming` and its Fetch `Headers` were never created. A native `Request`
+ * passed with unrelated bindings has headers of its own, and created ones may
+ * have been edited in place (`ctx.req.raw.headers.set()`), so both are read
+ * from the Fetch request. Never creates a lazy `ctx.req.raw`.
+ */
+export function readCurrentHeader(state: RequestState, name: string) {
+	const { incoming } = state
+	const request = getCurrentRequest(state)
+	if (incoming && ownsIncoming(request, incoming) && !hasFetchHeaders(request))
+		return readRequestHeader(request, incoming, name)
+	return request.headers.get(name) ?? undefined
+}
+
+/**
+ * Reads a header the transport framed the body by, for a request
+ * `isTransportFramed()` accepts: from Node's parsed headers, or from the
+ * snapshot taken when `Bun.serve` handed the request over. Middleware can
+ * edit the Fetch headers in place, but the connection still carries the body
+ * the client sent.
+ */
+export function readTransportFramingHeader(
+	{ incoming, rawRequest }: RequestState,
+	name: FramingHeader
+) {
+	if (incoming) return readRequestHeader(rawRequest, incoming, name)
+	const snapshot = getBunFramingSnapshot(rawRequest)
+	const value =
+		name === 'content-length'
+			? snapshot?.contentLength
+			: snapshot?.transferEncoding
+	return value ?? undefined
 }
 
 /**
@@ -93,14 +135,7 @@ export function mayHaveRequestBody(state: RequestState) {
  */
 export function getContentType(state: RequestState) {
 	if (state.contentType === undefined)
-		state.contentType =
-			(state.currentRaw
-				? state.currentRaw.headers.get('content-type')
-				: readRequestHeader(
-						state.rawRequest,
-						state.incoming,
-						'content-type'
-					)) ?? null
+		state.contentType = readCurrentHeader(state, 'content-type') ?? null
 	return state.contentType ?? undefined
 }
 
@@ -108,7 +143,8 @@ export function getContentType(state: RequestState) {
  * Whether a request carries more than one `Content-Type`, which is a
  * singleton header: a comma outside a quoted parameter value (how Fetch
  * `Headers` join repeated headers), or, on Node.js, where `IncomingMessage`
- * keeps only the first `Content-Type`, a second one in `rawHeaders`.
+ * keeps only the first `Content-Type`, a second one in `rawHeaders`. Those
+ * describe only the request `@hono/node-server` created for `incoming`.
  */
 export function hasDuplicateContentType(
 	state: RequestState,
@@ -120,7 +156,7 @@ export function hasDuplicateContentType(
 	if (
 		!rawHeaders ||
 		incoming.headers['content-type'] === undefined ||
-		state.ctx.req.raw !== state.rawRequest
+		!ownsIncoming(getCurrentRequest(state), incoming)
 	)
 		return false
 	let count = 0

@@ -7,9 +7,14 @@ import {
 	type RequestSizeLimit,
 } from '../options'
 import {
+	type FramingHeader,
+	readTransportFramingHeader,
+} from '../request/request-headers'
+import { hasTrustedFraming } from '../request/request-state'
+import {
 	getCurrentRequestHeader,
-	hasTrustedFraming,
-} from '../request/request-state'
+	getExistingState,
+} from '../request/request-state-core'
 import {
 	createMultipartLimitScanner,
 	type MultipartLimitScanner,
@@ -44,7 +49,7 @@ export function enforceRequestBodyLimit(
 	if (effectiveBodyLimit === Number.POSITIVE_INFINITY && !multipartScanner) {
 		// No limit still rejects a length no body can have.
 		const contentLength = parseContentLength(
-			getCurrentRequestHeader(ctx, 'content-length')
+			getFramingHeader(ctx, 'content-length', hasTrustedFraming(ctx))
 		)
 		if (contentLength !== undefined && contentLength > Number.MAX_SAFE_INTEGER)
 			return rejectDeclaredLength(ctx, 'Payload too large')
@@ -80,21 +85,39 @@ function enforceRawBodyLimit(
 	errorMessage: string,
 	multipartScanner?: MultipartLimitScanner
 ) {
+	const trustedFraming = hasTrustedFraming(ctx)
 	const contentLength = parseContentLength(
-		getCurrentRequestHeader(ctx, 'content-length')
+		getFramingHeader(ctx, 'content-length', trustedFraming)
 	)
 	if (contentLength !== undefined) {
 		if (contentLength > maxBytes || contentLength > Number.MAX_SAFE_INTEGER)
 			return rejectDeclaredLength(ctx, errorMessage)
 		if (
 			!multipartScanner &&
-			getCurrentRequestHeader(ctx, 'transfer-encoding') === undefined &&
-			hasTrustedFraming(ctx)
+			trustedFraming &&
+			getFramingHeader(ctx, 'transfer-encoding', trustedFraming) === undefined
 		)
 			return
 	}
 
 	return readBodyWithinLimit(ctx, maxBytes, errorMessage, multipartScanner)
+}
+
+/**
+ * A header that frames the body (`Content-Length`, `Transfer-Encoding`). Over
+ * trusted framing it is the one the transport framed the body by, whatever
+ * middleware set on the Fetch headers since. Other requests are framed by
+ * their own Fetch headers.
+ */
+function getFramingHeader(
+	ctx: Context,
+	name: FramingHeader,
+	trustedFraming: boolean
+) {
+	const state = trustedFraming ? getExistingState(ctx) : undefined
+	return state
+		? readTransportFramingHeader(state, name)
+		: getCurrentRequestHeader(ctx, name)
 }
 
 async function rejectDeclaredLength(ctx: Context, errorMessage: string) {
