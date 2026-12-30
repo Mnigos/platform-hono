@@ -239,6 +239,21 @@ export async function readIncomingBody(
 	return body
 }
 
+/** A body stream, or the reader that holds it. */
+interface Cancelable {
+	cancel: () => Promise<void>
+}
+
+/**
+ * Starts cancelling a rejected Fetch body, without waiting for it. The body
+ * of a request something cloned is one of two branches, and cancelling it
+ * settles only once the clone's body is cancelled or read too, which may
+ * never happen.
+ */
+export function cancelBody(body: Cancelable | null) {
+	body?.cancel().catch(noop)
+}
+
 /**
  * Reads a Fetch body stream within its limits. With `env`, the bindings of
  * the connection the body arrives on, a rejected body is drained as
@@ -262,7 +277,7 @@ export async function readStreamBody(
 				: value
 		const error = collectChunk(body, chunk, limit)
 		if (error) {
-			await reader.cancel().catch(() => undefined)
+			cancelBody(reader)
 			drainIncoming(env)
 			throw error
 		}

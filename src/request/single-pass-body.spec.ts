@@ -660,6 +660,27 @@ describe('single-pass request bodies', () => {
 		expect(resume).not.toHaveBeenCalled()
 	})
 
+	test.each([
+		['its declared length', { 'content-length': '9' }],
+		['the bytes read', {}],
+	])('rejects a cloned request over the limit by %s without waiting for the clone', async (_case, headers) => {
+		const adapter = createLimitedAdapter(4)
+		const request = new Request('http://localhost/echo', {
+			body: '{"a":123}',
+			headers: { 'content-type': 'application/json', ...headers },
+			method: 'POST',
+		})
+		const clone = request.clone()
+
+		const response = await Promise.race([
+			adapter.hono.request(request),
+			new Promise<undefined>(resolve => setTimeout(resolve, 1000)),
+		])
+
+		expect(response?.status).toBe(413)
+		await expect(clone.text()).resolves.toBe('{"a":123}')
+	})
+
 	test('leaves the connection of a native Request without a body alone', async () => {
 		const adapter = createLimitedAdapter(4)
 		const env = createChunkedNodeEnv(['too long'])

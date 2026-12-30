@@ -22,6 +22,7 @@ import {
 import { ownsIncoming, ownsUnreadIncoming } from '../server/node-internals'
 import {
 	type CollectedBody,
+	cancelBody,
 	checkBufferedBody,
 	concatChunks,
 	drainIncoming,
@@ -211,7 +212,7 @@ function ownsConnectionBody(
  * creating the Fetch body stream only to cancel it; other requests cancel
  * their Fetch body.
  */
-async function rejectDeclaredLength(
+function rejectDeclaredLength(
 	ctx: Context,
 	errorMessage: string,
 	contentLength: number
@@ -221,8 +222,8 @@ async function rejectDeclaredLength(
 	if (ownsConnectionBody(ctx, incoming))
 		rejectIncomingBody({ ...env, incoming }, contentLength)
 	else if (!getExistingState(ctx)?.pendingRawRequest)
-		await ctx.req.raw.body?.cancel().catch(() => undefined)
-	throw new PayloadTooLargeException(errorMessage)
+		cancelBody(ctx.req.raw.body)
+	return Promise.reject(new PayloadTooLargeException(errorMessage))
 }
 
 /**

@@ -230,4 +230,24 @@ describe('body layer over HTTP', () => {
 			await app.close()
 		}
 	})
+
+	test.each([
+		[4, '1', 413],
+		[false, '9007199254740993', 201],
+	] as const)('limits a body by its own length with bodyLimit: %s when a wrapped hono.fetch sets Content-Length: %s', async (bodyLimit, contentLength, status) => {
+		const adapter = new HonoAdapter({ bodyLimit })
+		const { hono } = adapter
+		const honoFetch = hono.fetch
+		hono.fetch = ((request, env, executionCtx) => {
+			request.headers.set('content-length', contentLength)
+			return honoFetch(request, env, executionCtx)
+		}) as Hono['fetch']
+		const app = await startApp(adapter)
+		try {
+			const response = await postJson(app.baseUrl, '/echo', '{"a":123}')
+			expect(response.status).toBe(status)
+		} finally {
+			await app.close()
+		}
+	})
 })
